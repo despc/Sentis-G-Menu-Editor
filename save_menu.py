@@ -406,7 +406,8 @@ class DefinitionMenu:
 
         all_pairs = defaultdict(list)
         for key, block in self.blocks.items():
-            on_menu = grouped[key] == key if key in grouped else flag(block.element, "GuiVisible")
+            # The unfiltered menu admits public standalone pairs even with GuiVisible=false.
+            on_menu = grouped.get(key, key) == key
             if key in visible_blocks and on_menu:
                 all_pairs[pair_name(block.element, key)].append(key)
         positioned, tail = {}, []

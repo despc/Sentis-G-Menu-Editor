@@ -13,7 +13,6 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from zipfile import BadZipFile, ZipFile
 
-from game_menu_preview import load_game_preview
 from mod_layout import CUSTOM, local_targets, write_changes
 from research_menu import ResearchEditor
 from save_menu import load_menu, saved_worlds
@@ -144,8 +143,6 @@ class Editor:
         self.world = None
         self.can_edit = False
         self.layout_target = None
-        self.game_preview = None
-        self.show_game_layout = False
         self.edit_buttons = []
         self.icons = IconCache(storage)
         window.title("Редактор G-меню Space Engineers")
@@ -183,7 +180,6 @@ class Editor:
         ttk.Button(top, text="Моды", command=self.show_mods).pack(side="right", padx=3)
         ttk.Button(top, text="Перечитать файлы модов", command=self.reload_world).pack(side="right", padx=3)
         ttk.Button(top, text="Отменить", command=self.undo_active).pack(side="right", padx=3)
-        self.view_button = ttk.Button(top, command=self.toggle_layout_view)
 
         self.tabs = ttk.Notebook(window)
         self.tabs.pack(fill="both", expand=True, padx=12, pady=8)
@@ -267,7 +263,6 @@ class Editor:
             except (OSError, ET.ParseError) as error:
                 self.world_error = str(error)
         self.progress.set_source(self.world.research if self.world is not None else None)
-        self.refresh_game_preview()
         self.reload()
 
     def edit_button(self, parent, title, command):
@@ -317,7 +312,6 @@ class Editor:
         self.world, self.layout_target = source, None
         self.edits, self.undo, self.dirty = {}, [], False
         self.progress.set_source(source.research)
-        self.refresh_game_preview()
         self.reload()
 
     def show_mods(self):
@@ -344,27 +338,10 @@ class Editor:
             content.insert("end", "Файлы с ошибкой чтения\n" + "\n".join(self.world.issues))
         content.configure(state="disabled")
 
-    def refresh_game_preview(self):
-        self.game_preview = load_game_preview(self.world, self.storage) if self.world else None
-        self.show_game_layout = self.game_preview is not None
-
-    def toggle_layout_view(self):
-        if self.game_preview is not None:
-            self.show_game_layout = not self.show_game_layout
-            self.reload()
-
     def reload(self):
         base = self.world.categories.copy() if self.world is not None else {}
         grids = self.world.grids.copy() if self.world is not None else {}
-        if self.show_game_layout:
-            base, recorded = self.game_preview
-            grids = grids | recorded
-        if self.game_preview is not None:
-            self.view_button.configure(text="Править в моде" if self.show_game_layout else "Показать меню игры")
-            self.view_button.pack(side="right", padx=3)
-        else:
-            self.view_button.pack_forget()
-        self.can_edit = bool(not self.show_game_layout and self.world and local_targets(self.world, self.user_data))
+        self.can_edit = bool(self.world and local_targets(self.world, self.user_data))
         for button in self.edit_buttons:
             button.state(["!disabled"] if self.can_edit else ["disabled"])
         try:
@@ -376,7 +353,7 @@ class Editor:
                     key = slot.get("id")
                     if key:
                         icons = tuple(icon.text for icon in slot.findall("Icon") if icon.text)
-                        tile = (slot.get("name", key), slot.get("content", content), icons)
+                        tile = (slot.get("name", key), content, icons)
                         category_catalog.setdefault(key, tile)
                         catalog.setdefault(key, tile)
             variants = self.world.variant_members if self.world is not None else {}
@@ -400,14 +377,13 @@ class Editor:
         self.refresh_categories(self.category or ALL)
 
     def name(self, category):
-        edit = None if self.show_game_layout else self.edits.get(category)
+        edit = self.edits.get(category)
         return (edit.get("name") if edit is not None else None) or self.base.get(category, category)
 
     def refresh_categories(self, preferred):
-        edits = {} if self.show_game_layout else self.edits
-        self.category_ids = [key for key in dict.fromkeys([ALL, *self.base, *edits])
+        self.category_ids = [key for key in dict.fromkeys([ALL, *self.base, *self.edits])
                              if (key in self.base or key.startswith(CUSTOM)) and
-                             (key not in edits or edits[key].get("hidden") != "true")]
+                             (key not in self.edits or self.edits[key].get("hidden") != "true")]
         self.categories.delete(0, "end")
         for key in self.category_ids:
             suffix = "" if key in self.grids or key.startswith(CUSTOM) else "  ·"
@@ -430,7 +406,7 @@ class Editor:
     def update_grid(self):
         self.cancel_variant_drag()
         snapshot = self.grids.get(self.category)
-        edit = None if self.show_game_layout else self.edits.get(self.category)
+        edit = self.edits.get(self.category)
         edited = edit.find("Grid") if edit is not None else None
         self.columns = int(snapshot.get("columns")) if snapshot is not None else 10
         if snapshot is None and edited is not None:
@@ -446,9 +422,7 @@ class Editor:
             missing = sum(mod.location is None for mod in self.world.mods)
             count = f"{len(self.world.mods)} модов" + (f" · {missing} отсутствуют на диске" if missing else "")
             source = "файлы игры и модов"
-            if self.show_game_layout and self.category in self.game_preview[1]:
-                source = "последняя сохранённая раскладка игры"
-            elif self.category and self.category.startswith(CUSTOM):
+            if self.category and self.category.startswith(CUSTOM):
                 source = "пользовательская категория"
             mode = "" if self.can_edit else " · просмотр"
             self.source.set(f"{self.world.path.name} · {count} · {source}{mode}")
@@ -458,8 +432,6 @@ class Editor:
             self.status.set("Выберите мир через «Сохранение…», чтобы загрузить категории.")
         elif not self.grid_available():
             self.status.set("Для этой категории пока нет данных раскладки.")
-        elif self.show_game_layout:
-            self.status.set("Чтобы изменить файлы локального мода, нажмите «Править в моде».")
         elif self.can_edit and self.category == ALL:
             self.status.set("Перетащите плитку или нажмите пробел, чтобы сдвинуть выбранный блок и все следующие.")
         elif self.can_edit:
@@ -490,12 +462,7 @@ class Editor:
             self.refresh_categories(category)
 
     def save(self):
-        if not self.dirty:
-            return
-        if self.show_game_layout:
-            self.show_game_layout = False
-            self.reload()
-        if not self.can_edit:
+        if not self.can_edit or not self.dirty:
             return
         targets = local_targets(self.world, self.user_data)
         if self.layout_target is not None:
