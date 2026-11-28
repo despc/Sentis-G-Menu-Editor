@@ -1,13 +1,21 @@
 import copy
+from hashlib import sha256
+from heapq import heappop, heappush
 import json
+import os
 import tempfile
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
 from research_menu import replace_bytes
-from save_menu import (ADJUSTMENTS, ALL, CATEGORY_LAYOUTS_PATH, COLUMNS, HIDDEN_BLOCK_POSITION,
-                       LEGACY_ADJUSTMENTS, MAX_BLOCK_POSITION, NATIVE_CATEGORY_FILE, NATIVE_CATEGORY_ID,
-                       has_mod_adjuster, parse_category_layouts)
+from save_menu import (ADJUSTMENTS, ALL, CATEGORY_LAYOUTS_PATH, COLUMNS, GROUP_CARRIER_LARGE,
+                       GROUP_CARRIER_SMALL, GROUP_LAYOUT_FILE, GROUP_LAYOUT_PATCH, GROUP_SPACER,
+                       HIDDEN_BLOCK_POSITION, LEGACY_ADJUSTMENTS, MAX_BLOCK_POSITION,
+                       NATIVE_CATEGORY_FILE, NATIVE_CATEGORY_ID, ORDERED_CATEGORY_FILE,
+                       SIDEBAR_ORDER_MARKER, SIDEBAR_ORDER_PATH,
+                       SIDEBAR_SCRIPT_PATH, SIDEBAR_SORT_PREFIX, has_mod_adjuster, parse_category_layouts,
+                       parse_sidebar_order,
+                       read_definitions)
 
 CUSTOM = "sentis-editor-"
 DEFINITIONS = "WorldGMenuLayout.sbc"
@@ -190,7 +198,425 @@ def native_category_spacers(menu, target, document, category, order):
     return spacers
 
 
-def write_changes(menu, target, edits, storage, *, category_orders=None, game_category=None):
+def ordered_category_spacers(menu, document, category, order):
+    if order is None:
+        return [], ()
+    if (category not in menu.grids and not category.startswith(CUSTOM)) or len(order) > MAX_BLOCK_POSITION:
+        raise ValueError("Недопустимая игровая раскладка категории.")
+    blocks = section(document, "CubeBlocks")
+    slug = sha256(category.encode("utf-8")).hexdigest()[:16]
+    pairs, spacers = [], []
+    for index, tile in enumerate(without_trailing_blanks(order)):
+        if tile is not None:
+            pair = pair_for(menu, tile)
+            if pair is None or tile.startswith("item:"):
+                raise ValueError("Игровой порядок поддерживает только плитки блоков.")
+        else:
+            pair = f"{NATIVE_CATEGORY_ID.partition('/')[2]}Ordered{slug}_{index}"
+            spacer = f"CubeBlock/{pair}"
+            spacers.append(spacer)
+            group_block(blocks, spacer, pair, "Large", public=True)
+        pairs.append(pair)
+    if len(set(pairs)) != len(pairs):
+        raise ValueError("В игровом порядке есть повторяющиеся пары блоков.")
+    return spacers, tuple(pairs)
+
+
+def merge_pair_orders(menu, orders):
+    # Every saved category contributes its own sequence. The game's shared
+    # order must satisfy all these sequences, including category-specific blanks.
+    edges = {}
+    for pairs in orders.values():
+        for pair in pairs:
+            edges.setdefault(pair, {})
+        for before, after in zip(pairs, pairs[1:]):
+            edges[before][after] = None
+    # Preserve the order of participating roots in the already exported
+    # group layouts. Their stages continue to expand independently.
+    for key in menu.group_layouts:
+        roots = [pair for run in menu.category_runs.get(key, ())
+                 if (pair := pair_for(menu, run[0])) in edges]
+        for before, after in zip(roots, roots[1:]):
+            if before != after:
+                edges[before][after] = None
+    incoming = dict.fromkeys(edges, 0)
+    for followers in edges.values():
+        for pair in followers:
+            incoming[pair] += 1
+    original_rank = {pair: index for index, pair in enumerate(menu.block_pair_origins)}
+    priority = original_rank.copy()
+    for pairs in orders.values():
+        anchor = len(original_rank)
+        for pair in reversed(pairs):
+            if pair in original_rank:
+                anchor = original_rank[pair]
+            else:
+                priority.setdefault(pair, anchor)
+    ready = []
+    for pair in edges:
+        if incoming[pair] == 0:
+            heappush(ready, (priority[pair], pair))
+    merged = []
+    while ready:
+        _, pair = heappop(ready)
+        merged.append(pair)
+        for follower in edges[pair]:
+            incoming[follower] -= 1
+            if incoming[follower] == 0:
+                heappush(ready, (priority[follower], follower))
+    if len(merged) != len(edges):
+        names = ", ".join(menu.categories.get(key, key).strip() for key, pairs in orders.items()
+                          if any(incoming[pair] for pair in pairs))
+        raise ValueError(f"Общие блоки требуют несовместимого порядка: {names}. Раскладки остались в редакторе.")
+    return tuple(merged)
+
+
+def group_block(section, ident, pair, size, public=False):
+    definition = ET.SubElement(section, "Definition")
+    type_id, _, subtype = ident.partition("/")
+    ET.SubElement(definition, "Id", Type=type_id, Subtype=subtype)
+    for tag, value in (
+        ("DisplayName", subtype), ("CubeSize", size), ("BlockTopology", "TriangleMesh"),
+        ("Model", fr"Models\Cubes\{size}\CargoContainerSmall.mwm"), ("BlockPairName", pair),
+        ("Public", str(public).lower()), ("GuiVisible", str(public).lower()), ("IsInventoryItem", "true"),
+        ("AvailableInSurvival", "false"), ("PCU", "1"),
+    ):
+        set_value(definition, tag, value)
+    ET.SubElement(definition, "Size", x="1", y="1", z="1")
+    ET.SubElement(ET.SubElement(definition, "Components"), "Component", Subtype="SteelPlate", Count="1")
+    ET.SubElement(definition, "CriticalComponent", Subtype="SteelPlate", Index="0")
+
+
+def write_group_layouts(menu, definitions, adjustment, layouts, *, strict_after=()):
+    definitions.attrib.clear()
+    for root, tag in ((definitions, "CubeBlocks"), (adjustment, "CubeBlocks"),
+                      (adjustment, "CategoryClasses")):
+        part = root.find(tag)
+        if part is not None:
+            root.remove(part)
+    if not layouts:
+        return
+
+    guards = {guard for guard, _, _ in layouts.values()}
+    if len(guards) != 1:
+        raise ValueError("Игровые раскладки должны использовать одну пару для пустых ячеек.")
+    guard = next(iter(guards))
+    members = [key for key, pair in menu.block_pairs.items() if pair == guard]
+    if not members or any(menu.research.blocks[key][3] != "Large" for key in members):
+        raise ValueError("Для разрывов строк нужна пара со свободным местом на малой сетке.")
+    carriers = [key for key, (_, mode, _) in layouts.items() if mode == "carrier"]
+    if len(carriers) > 1:
+        raise ValueError("Отдельная последовательность одиночных блоков поддерживается в одной категории.")
+
+    definitions.set("GMenuEditorCategories", "|".join(layouts))
+    definitions.set("GMenuEditorSpacerPair", guard)
+    definitions.set("GMenuEditorDirectCategories", "|".join(key for key, (_, mode, _) in layouts.items()
+                                                            if mode == "direct"))
+    blocks = ET.SubElement(definitions, "CubeBlocks")
+    group_block(blocks, GROUP_SPACER, guard, "Small")
+    if carriers:
+        definitions.set("GMenuEditorCarrierCategory", carriers[0])
+        pair = GROUP_CARRIER_LARGE.partition("/")[2]
+        group_block(blocks, GROUP_CARRIER_LARGE, pair, "Large")
+        group_block(blocks, GROUP_CARRIER_SMALL, pair, "Small", public=True)
+
+    stages = {}
+    roots = set()
+    classes = ET.SubElement(adjustment, "CategoryClasses")
+
+    def ident(tile):
+        return tile.partition("MyObjectBuilder_")[2] if tile is not None else GROUP_SPACER
+
+    def add_stages(head, entries):
+        previous = stages.get(head, ())
+        longer, shorter = sorted((previous, entries), key=len, reverse=True)
+        if previous and (longer[:len(shorter)] != shorter or any(
+                member != GROUP_SPACER for member in longer[len(shorter):])):
+            raise ValueError("Для общей группы заданы разные последовательности. Согласуйте раскладки обеих категорий.")
+        stages[head] = longer
+
+    for category, (_, mode, order) in layouts.items():
+        starts = [i for i, tile in enumerate(order) if tile and tile.startswith("group:")]
+        real = [tile for tile in order if tile is not None]
+        pairs = [pair_for(menu, tile) for tile in real]
+        if (not starts or starts[0] != 0 or len(order) > MAX_BLOCK_POSITION or None in pairs
+                or guard in pairs or len(pairs) != len(set(pairs))):
+            raise ValueError(f"Игровая раскладка «{menu.categories.get(category, category)}» требует групп и уникальных пар блоков.")
+
+        last = len(order)
+        while last > 0 and order[last - 1] is None:
+            last -= 1
+        category_entries = [ident(order[i]) for i in starts]
+        roots.update(order[i] for i in starts)
+        if mode in ("direct", "carrier"):
+            family = {pair_for(menu, tile) for tile in menu.variant_members.get(order[starts[-1]], ())}
+            tail = next((i for i in range(starts[-1] + 1, last)
+                         if order[i] is not None and pair_for(menu, order[i]) not in family), last)
+            if tail < last and mode == "carrier":
+                if order[tail - 1] is not None:
+                    raise ValueError("Оставьте пустую ячейку перед отдельной строкой одиночных блоков.")
+                category_entries.append(GROUP_CARRIER_SMALL)
+                add_stages(GROUP_CARRIER_LARGE, tuple(map(ident, order[tail:last])))
+                last = tail - 1
+            elif tail < last:
+                if any(tile is None for tile in order[tail:last]):
+                    raise ValueError("Одиночные блоки в конце категории идут подряд.")
+                category_entries.extend(map(ident, order[tail:last]))
+                last = tail
+
+        for start, end in zip(starts, starts[1:] + [last]):
+            add_stages(ident(order[start]), tuple(map(ident, order[start + 1:end])))
+
+        node = category_node(classes, category, False)
+        set_value(node, "StrictSearch", "false")
+        items = ET.SubElement(node, "ItemIds")
+        for key in category_entries:
+            ET.SubElement(items, "string").text = key
+
+    # Other non-strict categories skip a stage whose pair is directly
+    # selected there. The shared hidden spacer uses this to stay local.
+    for key, runs in menu.category_runs.items():
+        if key not in layouts and key not in strict_after and roots.intersection(run[0] for run in runs):
+            if not any(pair_for(menu, run[0]) == guard for run in runs):
+                raise ValueError(f"Разрывы строк затронут другую категорию «{menu.categories[key]}».")
+
+    cubes = ET.SubElement(adjustment, "CubeBlocks")
+    for root, members in stages.items():
+        definition = ET.SubElement(cubes, "Definition")
+        type_id, _, subtype = root.partition("/")
+        # "(null)" is the UI spelling. ModAdjuster hashes it as a literal subtype.
+        ET.SubElement(definition, "Id", Type=type_id, Subtype="" if subtype == "(null)" else subtype)
+        variants = ET.SubElement(definition, "BlockVariants")
+        for member in members:
+            type_id, _, subtype = member.partition("/")
+            ET.SubElement(variants, "BlockVariant", Type=type_id, Subtype="" if subtype == "(null)" else subtype)
+
+
+def category_slots(menu, key):
+    return [slot.get("id") for slot in menu.grids.get(key, ())]
+
+
+def without_trailing_blanks(slots):
+    end = len(slots)
+    while end and slots[end - 1] is None:
+        end -= 1
+    return slots[:end]
+
+
+def plan_group_layouts(menu, target, active, changed, edited):
+    def compile_layouts(layouts):
+        definitions, adjustment = ET.Element("Definitions"), ET.Element("Definitions")
+        write_group_layouts(menu, definitions, adjustment, layouts, strict_after=active.keys() - layouts.keys())
+        return definitions, adjustment
+
+    def matches_game(layouts, documents):
+        if menu.content is None:
+            return True
+        definitions, adjustment = documents
+        reader = read_definitions(menu.content, menu.mods, menu.survival, menu.russian, group_target=target,
+                                  group_layout=xml_bytes(definitions), group_patch=xml_bytes(adjustment))
+        preview = reader.build(menu.path, menu.mods)
+        if any(without_trailing_blanks(category_slots(preview, key)) != without_trailing_blanks(order)
+               for key, (_, _, order) in layouts.items() if key in menu.grids or key in preview.grids):
+            return False
+        return all(category_slots(menu, key) == category_slots(preview, key)
+                   for key in (menu.grids.keys() | preview.grids.keys()) - layouts.keys() - changed - edited)
+
+    def attempt(layouts):
+        try:
+            result = compile_layouts(layouts)
+        except ValueError:
+            return None
+        return result if matches_game(layouts, result) else None
+
+    candidate = attempt(active)
+    if candidate is not None:
+        return (*candidate, ())
+
+    retained = {key: layout for key, layout in active.items() if key not in changed}
+    candidate = compile_layouts(retained)
+    if not matches_game(retained, candidate):
+        raise ValueError("Не удалось сохранить игровые ряды остальных категорий.")
+
+    fallback = []
+    for key, layout in active.items():
+        if key not in changed:
+            continue
+        trial = retained | {key: layout}
+        result = attempt(trial)
+        if result is None:
+            fallback.append(key)
+        else:
+            retained, candidate = trial, result
+    return (*candidate, tuple(fallback))
+
+
+def ensure_edit_grid(edits, key, slots):
+    edit = edits.get(key)
+    if edit is not None and edit.find("Grid") is not None:
+        return
+    edit = ET.Element("Category") if edit is None else copy.deepcopy(edit)
+    edits[key] = edit
+    grid = ET.SubElement(edit, "Grid")
+    for tile in slots:
+        if tile is not None:
+            ET.SubElement(grid, "Slot", id=tile)
+
+
+SIDEBAR_BEGIN = b"// <GMenuEditor.CategoryOrder>"
+SIDEBAR_END = b"// </GMenuEditor.CategoryOrder>"
+
+
+def sidebar_script(order, pairs=()):
+    items = ",\n".join("            " + json.dumps(key, ensure_ascii=True) for key in order)
+    pair_items = ",\n".join("            " + json.dumps(pair, ensure_ascii=True) for pair in pairs)
+    metadata = SIDEBAR_ORDER_MARKER + json.dumps(list(order), ensure_ascii=True)
+    source = f"""{metadata}
+namespace GMenuEditorCategoryOrder
+{{
+    using System;
+    using System.Collections.Generic;
+    using System.Globalization;
+    using Sandbox.Definitions;
+    using Sandbox.ModAPI;
+    using VRage.Game.Components;
+
+    [MySessionComponentDescriptor(MyUpdateOrder.NoUpdate)]
+    public sealed class CategoryOrder : MySessionComponentBase
+    {{
+        private static readonly string[] Order =
+        {{
+{items}
+        }};
+
+        private static readonly string[] BlockPairs =
+        {{
+{pair_items}
+        }};
+
+        private readonly List<KeyValuePair<string, MyCubeBlockDefinitionGroup>> originalPairs =
+            new List<KeyValuePair<string, MyCubeBlockDefinitionGroup>>();
+
+        private readonly Dictionary<MyGuiBlockCategoryDefinition, string> originalNames =
+            new Dictionary<MyGuiBlockCategoryDefinition, string>();
+
+        public override void BeforeStart()
+        {{
+            if (MyAPIGateway.Utilities.IsDedicated)
+                return;
+
+            var categories = MyDefinitionManager.Static.GetCategories();
+            for (int index = 0; index < Order.Length; index++)
+            {{
+                MyGuiBlockCategoryDefinition category;
+                if (!categories.TryGetValue(Order[index], out category) || !category.IsBlockCategory)
+                    continue;
+
+                // The toolbar sorts by Name. Keep the definition dictionary's keys intact.
+                originalNames[category] = category.Name;
+                category.Name = "{SIDEBAR_SORT_PREFIX}" + index.ToString("D6", CultureInfo.InvariantCulture);
+            }}
+
+            if (BlockPairs.Length == 0)
+                return;
+            const string spacerPrefix = "GMenuEditorNativeSlot_Ordered";
+            var pairs = MyDefinitionManager.Static.GetDefinitionPairs();
+            var ordered = new Queue<List<KeyValuePair<string, MyCubeBlockDefinitionGroup>>>();
+            var pending = new List<KeyValuePair<string, MyCubeBlockDefinitionGroup>>();
+            var selected = new HashSet<string>();
+            foreach (var key in BlockPairs)
+            {{
+                MyCubeBlockDefinitionGroup group;
+                if (!pairs.TryGetValue(key, out group))
+                    continue;
+                pending.Add(new KeyValuePair<string, MyCubeBlockDefinitionGroup>(key, group));
+                if (!key.StartsWith(spacerPrefix, StringComparison.Ordinal))
+                {{
+                    ordered.Enqueue(pending);
+                    pending = new List<KeyValuePair<string, MyCubeBlockDefinitionGroup>>();
+                    selected.Add(key);
+                }}
+            }}
+
+            originalPairs.AddRange(pairs);
+            pairs.Clear();
+            foreach (var pair in originalPairs)
+            {{
+                if (selected.Contains(pair.Key))
+                {{
+                    foreach (var item in ordered.Dequeue())
+                        pairs.Add(item.Key, item.Value);
+                }}
+                else if (!pair.Key.StartsWith(spacerPrefix, StringComparison.Ordinal))
+                    pairs.Add(pair.Key, pair.Value);
+            }}
+        }}
+
+        protected override void UnloadData()
+        {{
+            foreach (var entry in originalNames)
+                entry.Key.Name = entry.Value;
+
+            originalNames.Clear();
+            if (originalPairs.Count != 0)
+            {{
+                var pairs = MyDefinitionManager.Static.GetDefinitionPairs();
+                pairs.Clear();
+                foreach (var pair in originalPairs)
+                    pairs.Add(pair.Key, pair.Value);
+                originalPairs.Clear();
+            }}
+            base.UnloadData();
+        }}
+    }}
+}}
+"""
+    return source.encode("utf-8")
+
+
+def sidebar_files(target, order, pairs, read):
+    metadata = target / SIDEBAR_ORDER_PATH
+    standalone = target / SIDEBAR_SCRIPT_PATH
+    for path in (metadata, standalone):
+        previous = read(path)
+        if previous is not None:
+            parse_sidebar_order(previous)
+    source = sidebar_script(order, pairs)
+    parse_sidebar_order(source)
+    files = {metadata: source.splitlines(keepends=True)[0]}
+
+    # Space Engineers registers session components only from the first compiled
+    # script group of each mod. Use the first existing script in that group.
+    scripts = target / "Data" / "Scripts"
+    hosts = [Path(directory) / name for directory, _, names in os.walk(scripts)
+             for name in names if name.endswith(".cs") and Path(directory) / name != standalone]
+    if not hosts:
+        return files | {standalone: source}
+
+    files[standalone] = None
+    for index, host in enumerate(hosts):
+        current = read(host)
+        if current is None:
+            raise OSError(f"Файл скрипта удалён во время сохранения.\n{host}")
+        before, begin, after = current.partition(SIDEBAR_BEGIN)
+        if begin:
+            _, end, remainder = after.partition(SIDEBAR_END)
+            if not end or SIDEBAR_BEGIN in after or SIDEBAR_END in remainder:
+                raise ValueError(f"Повреждена секция порядка категорий в {host}.")
+            # The managed block owns the newline before and after its markers.
+            newline = b"\r\n" if before.endswith(b"\r\n") else b"\n"
+            current = before.removesuffix(newline) + remainder.removeprefix(newline)
+        if index == 0:
+            newline = b"\r\n" if b"\r\n" in current else b"\n"
+            body = source.split(b"\n", 1)[1].replace(b"\n", newline)
+            current = current + newline + SIDEBAR_BEGIN + newline + body + SIDEBAR_END + newline
+        if begin or index == 0:
+            files[host] = current
+    return files
+
+
+def write_changes(menu, target, edits, storage, *, category_orders=None, game_category=None, group_categories=None,
+                  sidebar_order=None, ordered_category=None):
     data = target / "Data"
     legacy_path = data / LEGACY_DEFINITIONS
     native_path = legacy_path if legacy_path.is_file() else data / DEFINITIONS
@@ -219,15 +645,62 @@ def write_changes(menu, target, edits, storage, *, category_orders=None, game_ca
     if target not in load_order:
         raise ValueError("Выберите локальный мод, подключённый к этому миру.")
     later_mods = load_order[load_order.index(target) + 1:]
-    category_orders = category_orders or {}
-    game_categories = set(menu.native_categories).intersection(category_orders)
+    category_orders = dict(category_orders or {})
+    edits = dict(edits)
+    if adjustable:
+        for key, (owner, order) in menu.category_layouts.items():
+            if (owner == target and key in menu.grids and key not in menu.native_categories
+                    and order is not None and all(tile is None or tile.startswith(("cube:", "group:"))
+                                                  for tile in order)):
+                category_orders.setdefault(key, order)
+    group_layouts = {key: (guard, menu.group_modes.get(key, "direct"))
+                     for key, guard in menu.group_layouts.items()}
+    group_layouts.update(group_categories or {})
+    for key in group_layouts.keys() & edits.keys():
+        grid = edits[key].find("Grid")
+        if grid is not None:
+            category_orders.setdefault(key, [slot.get("id") for slot in grid.findall("Slot")])
+    grouped = group_layouts.keys() & category_orders.keys()
+    positional_categories = menu.native_categories.keys() - menu.group_layouts.keys() - menu.ordered_categories.keys()
+    game_categories = positional_categories & category_orders.keys()
     if game_category is not None:
         game_categories.add(game_category)
-    if game_categories and len(set(menu.native_categories) | game_categories) != 1:
-        raise ValueError("В одном мире поддерживается один игровой порядок категории блоков.")
+    if game_categories and len(positional_categories | game_categories) != 1:
+        raise ValueError("В одном мире поддерживается один позиционный порядок категории блоков.")
+    ordered_pairs = menu.ordered_pairs
+    ordered_edits = {
+        key for key in category_orders
+        if key != ALL and key not in group_layouts and key not in game_categories
+        and (key in menu.ordered_categories or key == ordered_category or adjustable)
+    }
+    if ordered_category is not None and ordered_category not in ordered_edits:
+        raise ValueError("Для отдельного игрового порядка нужен ModAdjusterV2.")
+    group_patch = adjust_dir / GROUP_LAYOUT_PATCH
+    editor_only_rows = ()
+    if grouped:
+        if not adjustable or not any(mod.location == target and not mod.id for mod in menu.mods):
+            raise ValueError("Для игрового порядка нужен локальный мод и ModAdjusterV2.")
+        active = {}
+        for key, (guard, mode) in group_layouts.items():
+            if menu.native_categories.get(key, target) != target:
+                raise ValueError(f"Игровой порядок категории {key} хранится в другом локальном моде.")
+            if any(path.suffix.lower() == ".xml" and any(path.is_relative_to(mod) for mod in later_mods)
+                   for path in menu.category_sources.get(key, ())):
+                raise ValueError(f"Категорию {key} меняет мод, который загружается позже.")
+            stored = menu.category_layouts.get(key, (None, None))[1]
+            order = category_orders.get(key, stored)
+            if order is None:
+                continue
+            active[key] = (guard, mode, order)
+        definitions, adjustment, editor_only_rows = plan_group_layouts(menu, target, active, grouped, edits.keys())
+        for path, root in ((data / GROUP_LAYOUT_FILE, definitions), (group_patch, adjustment)):
+            document(path)
+            trees[path] = root
+        for key in editor_only_rows:
+            ensure_edit_grid(edits, key, category_orders[key])
+
     native_spacers = {}
-    edits = dict(edits)
-    for key in game_categories:
+    for key in tuple(game_categories):
         if not any(mod.location == target and not mod.id for mod in menu.mods):
             raise ValueError("Игровой порядок можно записать только в локальный мод.")
         owner = menu.native_categories.get(key, target)
@@ -239,16 +712,39 @@ def write_changes(menu, target, edits, storage, *, category_orders=None, game_ca
             raise ValueError("Сначала задайте порядок плиток категории.")
         order = category_orders[key]
         path = data / NATIVE_CATEGORY_FILE
-        native_spacers[key] = native_category_spacers(menu, target, document(path), key, order)
-        edit = edits.get(key)
-        if edit is None or edit.find("Grid") is None:
-            edit = ET.Element("Category") if edit is None else copy.deepcopy(edit)
-            edits[key] = edit
-            grid = ET.SubElement(edit, "Grid")
-            current = [slot.get("id") for slot in menu.grids[key].findall("Slot")]
-            for tile in current:
-                if tile is not None:
-                    ET.SubElement(grid, "Slot", id=tile)
+        root = document(path)
+        try:
+            native_spacers[key] = native_category_spacers(menu, target, root, key, order)
+        except ValueError:
+            native_spacers[key] = native_category_spacers(menu, target, root, key, None)
+            game_categories.remove(key)
+            ordered_edits.add(key)
+        ensure_edit_grid(edits, key, category_slots(menu, key) if order is None else order)
+
+    ordered_edits.update(editor_only_rows)
+    editor_only_rows = ()
+    if ordered_edits:
+        if not adjustable or not any(mod.location == target and not mod.id for mod in menu.mods):
+            raise ValueError("Для игрового порядка нужен локальный мод с ModAdjusterV2.")
+        active_orders = {
+            key: order for key, (_, order) in menu.category_layouts.items()
+            if key in menu.ordered_categories and order is not None
+        }
+        active_orders.update({key: category_orders[key] for key in category_orders if key in ordered_edits})
+        root = document(data / ORDERED_CATEGORY_FILE)
+        root.clear()
+        sequences = {}
+        for key, order in active_orders.items():
+            if menu.native_categories.get(key, target) != target:
+                raise ValueError(f"Игровой порядок категории {key} хранится в другом локальном моде.")
+            spacers, pairs = ordered_category_spacers(menu, root, key, order)
+            if pairs:
+                sequences[key] = pairs
+            native_spacers[key] = spacers
+            ensure_edit_grid(edits, key, category_slots(menu, key) if order is None else order)
+        ordered_pairs = merge_pair_orders(menu, sequences)
+        root.set("GMenuEditorOrders", json.dumps(sequences, ensure_ascii=False))
+        root.set("GMenuEditorPairs", json.dumps(ordered_pairs, ensure_ascii=False))
 
     for key, edit in edits.items():
         grid = edit.find("Grid")
@@ -302,12 +798,23 @@ def write_changes(menu, target, edits, storage, *, category_orders=None, game_ca
         content = xml_bytes(tree)
         if content != clean[path]:
             output[path] = content
-    if adjust_path in output:
+    if adjust_path in output or group_patch in output:
         existing = read(manifest_path) or b""
-        newline = b"\r\n" if b"\r\n" in existing else b"\n"
-        if adjust_path.name not in existing.decode("utf-8-sig").splitlines():
-            output[manifest_path] = (existing.rstrip(b"\r\n") + (newline if existing.strip() else b"")
-                                     + adjust_path.name.encode() + newline)
+        entries = existing.decode("utf-8-sig").splitlines()
+        names = [line.strip() for line in entries]
+        for path in (adjust_path, group_patch):
+            if path in output and path.name not in names:
+                entries.append(path.name)
+                names.append(path.name)
+        if group_patch.name in names and adjust_path.name in names:
+            group_index = names.index(group_patch.name)
+            adjust_index = names.index(adjust_path.name)
+            if adjust_index > group_index:
+                entries.insert(group_index, entries.pop(adjust_index))
+        if entries != existing.decode("utf-8-sig").splitlines():
+            newline = "\r\n" if b"\r\n" in existing else "\n"
+            encoding = "utf-8-sig" if existing.startswith(b"\xef\xbb\xbf") else "utf-8"
+            output[manifest_path] = (newline.join(entries) + newline).encode(encoding)
     if category_orders:
         for key in category_orders:
             current = menu.category_layouts.get(key)
@@ -321,8 +828,33 @@ def write_changes(menu, target, edits, storage, *, category_orders=None, game_ca
             content = (json.dumps(merged, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
             parse_category_layouts(content)
             output[path] = content
+    sidebar_target = menu.sidebar_source or target
+    if sidebar_order is None and (ordered_edits or (menu.sidebar_source == target and menu.sidebar_order)):
+        sidebar_order = menu.sidebar_order
+    if sidebar_order is not None:
+        if not any(mod.location == sidebar_target and not mod.id for mod in menu.mods):
+            raise ValueError("Порядок категорий можно записать только в локальный мод.")
+        for path, content in sidebar_files(sidebar_target, sidebar_order, ordered_pairs, read).items():
+            if content != read(path):
+                output[path] = content
     if not output:
-        return
+        return editor_only_rows
+
+    if ordered_edits and menu.content is not None:
+        definitions = read_definitions(menu.content, menu.mods, menu.survival, menu.russian,
+                                       overrides=output)
+        preview = definitions.build(menu.path, menu.mods)
+        generated = preview.ordered_categories.keys() | preview.group_layouts.keys() | game_categories
+        mismatched = []
+        for key in generated:
+            if key not in preview.grids or key in editor_only_rows:
+                continue
+            expected = category_orders.get(key, menu.category_layouts.get(key, (None, None))[1])
+            if expected is not None and without_trailing_blanks(category_slots(preview, key)) != without_trailing_blanks(expected):
+                mismatched.append(menu.categories.get(key, key).strip())
+        if mismatched:
+            raise ValueError("Игра не сможет воспроизвести раскладку: " + ", ".join(sorted(mismatched))
+                             + ". Файлы модов не изменены.")
 
     backups = storage / "layout-backups"
     backups.mkdir(parents=True, exist_ok=True)
@@ -330,9 +862,11 @@ def write_changes(menu, target, edits, storage, *, category_orders=None, game_ca
     for path in output:
         previous = originals[path]
         if previous is not None:
-            copy = backup / path.relative_to(target)
-            copy.parent.mkdir(parents=True, exist_ok=True)
-            copy.write_bytes(previous)
+            relative = (path.relative_to(target) if path.is_relative_to(target) else
+                        Path(sidebar_target.name) / path.relative_to(sidebar_target))
+            backup_file = backup / relative
+            backup_file.parent.mkdir(parents=True, exist_ok=True)
+            backup_file.write_bytes(previous)
     written = []
     try:
         for path, content in output.items():
@@ -340,14 +874,19 @@ def write_changes(menu, target, edits, storage, *, category_orders=None, game_ca
             current = path.read_bytes() if path.is_file() else None
             if current != originals[path]:
                 raise OSError(f"Файл изменился во время сохранения.\n{path}")
-            replace_bytes(path, content)
+            if content is None:
+                path.unlink()
+            else:
+                replace_bytes(path, content)
             written.append(path)
     except OSError:
         for path in reversed(written):
-            if path.read_bytes() == output[path]:
+            current = path.read_bytes() if path.is_file() else None
+            if current == output[path]:
                 previous = originals[path]
                 if previous is None:
-                    path.unlink()
+                    path.unlink(missing_ok=True)
                 else:
                     replace_bytes(path, previous)
         raise
+    return editor_only_rows

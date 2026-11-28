@@ -13,8 +13,19 @@ COLUMNS = 10
 MAX_BLOCK_POSITION = 10_000
 HIDDEN_BLOCK_POSITION = (-1, 0)
 CATEGORY_LAYOUTS_PATH = Path("Data") / "GMenuEditorCategoryLayouts.json"
+SIDEBAR_ORDER_PATH = Path("Data", "GMenuEditorCategoryOrder.txt")
+SIDEBAR_SCRIPT_PATH = Path("Data", "Scripts", "GMenuEditorCategoryOrder", "CategoryOrder.cs")
+SIDEBAR_ORDER_MARKER = "// GMenuEditor category order: "
+SIDEBAR_SORT_PREFIX = "0GMenuEditor_"
 NATIVE_CATEGORY_FILE = "00_GMenuEditorNativeCategoryOrder.sbc"
+ORDERED_CATEGORY_FILE = "GMenuEditorOrderedCategory.sbc"
 NATIVE_CATEGORY_ID = "CubeBlock/GMenuEditorNativeSlot_"
+GROUP_LAYOUT_FILE = "WorldGMenuGroupRows.sbc"
+GROUP_LAYOUT_PATCH = "WorldGMenuGroupRows.xml"
+GROUP_SPACER = "CubeBlock/GMenuEditorGroupSpacer"
+GROUP_CARRIER_LARGE = "CubeBlock/GMenuEditorGroupCarrierLarge"
+GROUP_CARRIER_SMALL = "CubeBlock/GMenuEditorGroupCarrierSmall"
+GROUP_HELPERS = {GROUP_SPACER, GROUP_CARRIER_LARGE, GROUP_CARRIER_SMALL}
 ADJUSTMENTS = "WorldGMenuCategories.xml"
 LEGACY_ADJUSTMENTS = "ZZZ_GMenuEditor.xml"
 WORKSHOP_APP = "244850"
@@ -61,6 +72,16 @@ class Menu:
     native_categories: dict[str, Path] = field(default_factory=dict)
     block_pair_origins: dict[str, Path | None] = field(default_factory=dict)
     strict_categories: set[str] = field(default_factory=set)
+    group_layouts: dict[str, str] = field(default_factory=dict)
+    group_modes: dict[str, str] = field(default_factory=dict)
+    category_runs: dict[str, list[list[str]]] = field(default_factory=dict)
+    sidebar_order: tuple[str, ...] = ()
+    sidebar_source: Path | None = None
+    ordered_categories: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    ordered_pairs: tuple[str, ...] = ()
+    content: Path | None = None
+    survival: bool = True
+    russian: bool = True
 
 
 @dataclass
@@ -272,6 +293,11 @@ class DefinitionMenu:
         self.category_sources = defaultdict(set)
         self.position_sources = {}
         self.native_categories = {}
+        self.ordered_categories = {}
+        self.ordered_pairs = ()
+        self.group_layouts = {}
+        self.group_modes = {}
+        self.stage_overrides = {}
 
     def icon_paths(self, element, location):
         icons = []
@@ -354,6 +380,8 @@ class DefinitionMenu:
                     if patch:
                         if previous is None:
                             continue
+                        if tag == "CubeBlocks" and (stages := element.find("BlockVariants")) is not None:
+                            self.stage_overrides[key] = [definition_id(node) for node in stages]
                         element = merge_fields(previous.element, element)
                         icons = icons or previous.icons
                         if tag == "CubeBlocks" and element.find("BlockPairName") is None:
@@ -361,17 +389,49 @@ class DefinitionMenu:
                             ET.SubElement(element, "BlockPairName").text = pair_name(previous.element, key)
                     table[key] = Definition(element, icons, previous.origin if previous is not None else source)
 
-    def read_source(self, location, russian):
+    def read_source(self, location, russian, *, group_layout=None, overrides=None):
         try:
-            for name, read in document_files(location, ".sbc"):
+            files = document_files(location, ".sbc")
+            if group_layout is not None or overrides:
+                by_name = dict(files)
+                if group_layout is not None:
+                    by_name[str(Path("Data") / GROUP_LAYOUT_FILE)] = lambda: group_layout
+                for path, raw in (overrides or {}).items():
+                    if path.suffix.casefold() == ".sbc" and path.is_relative_to(location):
+                        by_name[str(path.relative_to(location))] = lambda raw=raw: raw
+                files = sorted(by_name.items(), key=lambda item: item[0].casefold())
+            for name, read in files:
                 try:
                     root = xml_document(read)
                     if root is not None:
                         source = location / name if location.is_dir() else location
                         if Path(name).name == NATIVE_CATEGORY_FILE and (category := root.get("GMenuEditorCategory")):
                             self.native_categories[category] = location
+                        if Path(name).name == ORDERED_CATEGORY_FILE:
+                            orders = json.loads(root.get("GMenuEditorOrders", "{}"))
+                            if not isinstance(orders, dict):
+                                raise ValueError("Некорректный список категорий.")
+                            if category := root.get("GMenuEditorCategory"):
+                                orders[category] = json.loads(root.get("GMenuEditorPairs", "[]"))
+                            for key, order in orders.items():
+                                if (not key or not isinstance(order, list) or len(order) > MAX_BLOCK_POSITION
+                                        or any(not isinstance(pair, str) or not pair for pair in order)
+                                        or len(set(order)) != len(order)):
+                                    raise ValueError("Некорректный список пар блоков.")
+                                self.native_categories[key] = location
+                                self.ordered_categories[key] = tuple(order)
+                            self.ordered_pairs = tuple(json.loads(root.get("GMenuEditorPairs", "[]")))
+                        if Path(name).name == GROUP_LAYOUT_FILE and (spacer_pair := root.get("GMenuEditorSpacerPair")):
+                            categories = root.get("GMenuEditorCategories", root.get("GMenuEditorCategory", ""))
+                            direct = root.get("GMenuEditorDirectCategories", root.get("GMenuEditorCategory", "")).split("|")
+                            carrier = root.get("GMenuEditorCarrierCategory")
+                            for category in filter(None, categories.split("|")):
+                                self.native_categories[category] = location
+                                self.group_layouts[category] = spacer_pair
+                                self.group_modes[category] = ("carrier" if category == carrier
+                                                              else "direct" if category in direct else "stages")
                         self.ingest(root, location, source=source)
-                except (ET.ParseError, OSError):
+                except (ET.ParseError, OSError, ValueError):
                     self.issues.append(f"{location} / {name}")
             fallback, localized = {}, {}
             for name, read in document_files(location, ".resx"):
@@ -392,20 +452,27 @@ class DefinitionMenu:
         except (OSError, BadZipFile):
             self.issues.append(str(location))
 
-    def read_adjustments(self, location):
+    def read_adjustments(self, location, *, group_patch=None, overrides=None):
         # ModAdjuster applies these named partial definitions after the normal SBC load.
         if not location.is_dir():
             return
         data = location / "Data" / "ModAdjuster"
         manifest = data / "ModAdjusterFiles.txt"
-        if not manifest.is_file():
-            return
-        for line in manifest.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        overrides = overrides or {}
+        raw = overrides.get(manifest)
+        if raw is None and manifest.is_file():
+            raw = manifest.read_bytes()
+        lines = raw.decode("utf-8-sig", errors="replace").splitlines() if raw is not None else []
+        if group_patch is not None and GROUP_LAYOUT_PATCH not in [line.strip() for line in lines]:
+            lines.append(GROUP_LAYOUT_PATCH)
+        for line in lines:
             name = line.strip()
             if not name or name.startswith("#") or Path(name).name != name:
                 continue
             try:
-                adjustment = ET.parse(data / name).getroot()
+                path = data / name
+                raw = group_patch if name == GROUP_LAYOUT_PATCH and group_patch is not None else overrides.get(path)
+                adjustment = ET.fromstring(raw) if raw is not None else ET.parse(path).getroot()
                 self.ingest(adjustment, location, patch=True, source=data / name)
                 if name in (ADJUSTMENTS, LEGACY_ADJUSTMENTS):
                     for category in adjustment.findall("CategoryClasses/Category"):
@@ -437,9 +504,28 @@ class DefinitionMenu:
             pair = pair_name(definition.element, key)
             size = definition.element.findtext("CubeSize", "Large")
             by_size[pair][size] = key
-            if size == "Large" and not key.startswith(NATIVE_CATEGORY_ID):
+            if size == "Large" and key not in GROUP_HELPERS and not key.startswith(NATIVE_CATEGORY_ID):
                 pair_origins.setdefault(pair, definition.origin)
         pairs = {pair: list(keys.values()) for pair, keys in by_size.items()}
+        # Exchange existing blocks only at their original positions. Insert
+        # blanks beside the next block so they don't move other categories.
+        category_pairs = []
+        ordered = []
+        pending = []
+        for pair in self.ordered_pairs:
+            if pair not in pairs:
+                continue
+            pending.append(pair)
+            if not pair.startswith("GMenuEditorNativeSlot_Ordered"):
+                ordered.append(pending)
+                pending = []
+        selected_pairs = {run[-1] for run in ordered}
+        replacements = iter(ordered)
+        for pair in pairs:
+            if pair in selected_pairs:
+                category_pairs.extend(next(replacements))
+            elif not pair.startswith("GMenuEditorNativeSlot_Ordered"):
+                category_pairs.append(pair)
 
         groups, grouped, group_icons, stages = {}, {}, {}, {}
         for variant in self.variants.values():
@@ -476,6 +562,8 @@ class DefinitionMenu:
                 group_icons[primary] = variant.icons or self.blocks[primary].icons
             for key in keys:
                 grouped[key] = primary
+
+        stages.update(self.stage_overrides)
 
         def block_tile(key):
             return tile_id("group" if key in group_icons else "cube", key)
@@ -517,6 +605,7 @@ class DefinitionMenu:
         for key in (*self.blocks, *self.items):
             subtypes[key.partition("/")[2]].append(key)
 
+        category_runs = {}
         for name in category_order(self.categories):
             category = self.categories[name]
             if not flag(category.element, "IsBlockCategory") or (not self.survival and not flag(category.element, "ShowInCreative")):
@@ -535,6 +624,8 @@ class DefinitionMenu:
                 def matches_category(key):
                     if key in spacers:
                         return strict and key in matches
+                    if key == GROUP_CARRIER_SMALL:
+                        return not strict and key in matches
                     if key not in visible_blocks:
                         return False
                     block = self.blocks[key].element
@@ -543,20 +634,33 @@ class DefinitionMenu:
                         return True
                     return not strict and any(member in matches for member in stages.get(key, ()))
 
-                matching_pairs = [
-                    [key for key in keys if key in visible_blocks or key in spacers]
-                    for keys in pairs.values() if any(matches_category(key) for key in keys)
-                ]
+                matching_pairs = [pairs[pair] for pair in category_pairs
+                                  if any(matches_category(key) for key in pairs[pair])]
                 already_selected = {key for keys in matching_pairs for key in keys}
+                runs = []
                 for keys in matching_pairs:
-                    primary = keys[0]
-                    selected.append(None if primary in spacers else primary)
+                    primary = next(key for key in keys if key in visible_blocks or key in spacers
+                                   or key == GROUP_CARRIER_SMALL)
+                    is_carrier = primary == GROUP_CARRIER_SMALL
+                    run = [None if primary in spacers or is_carrier else primary]
                     if not strict:
-                        selected.extend(member for member in stages.get(primary, ())
-                                        if member in visible_blocks and member not in already_selected)
+                        stage_owner = GROUP_CARRIER_LARGE if is_carrier else primary
+                        for member in stages.get(stage_owner, ()):
+                            if member not in already_selected:
+                                if member in visible_blocks:
+                                    run.append(member)
+                                elif member == GROUP_SPACER and member in self.blocks:
+                                    run.append(None)
+                        runs.append([block_tile(key) for key in run if key is not None])
+                    selected.extend(run)
+                if runs and not entries:
+                    category_runs[name] = runs
                 if None not in selected:
                     selected = list(dict.fromkeys(selected))
             entries.extend(block_tile(key) if key is not None else None for key in selected)
+            if name in self.group_layouts:
+                while entries and entries[-1] is None:
+                    entries.pop()
             if entries:
                 names[name] = self.display_name(category.element, name)
                 grids[name] = grid(name, list(entries) if None in entries else list(dict.fromkeys(entries)))
@@ -579,7 +683,7 @@ class DefinitionMenu:
             {key: (self.display_name(block.element, key.partition("/")[2]), str(self.content),
                    block.icons, block.element.findtext("CubeSize", ""))
              for key, block in self.blocks.items()
-             if flag(block.element, "Enabled") and not key.startswith(NATIVE_CATEGORY_ID)},
+             if flag(block.element, "Enabled") and key not in GROUP_HELPERS and not key.startswith(NATIVE_CATEGORY_ID)},
             targets,
         )
         variant_members = {}
@@ -590,14 +694,17 @@ class DefinitionMenu:
                 for member in members:
                     variant_members[tile_id("group", member)] = member_tiles
         block_pairs = {key: pair_name(self.blocks[key].element, key) for key in ordered_keys
-                       if not key.startswith(NATIVE_CATEGORY_ID)}
+                       if key not in GROUP_HELPERS and not key.startswith(NATIVE_CATEGORY_ID)}
         hidden = {key: self.display_name(self.categories[key].element, key) for key in self.hidden_layout
                   if key in self.categories and not flag(self.categories[key].element, "IsBlockCategory")}
         return Menu(path, mods, names, grids, self.issues, research, variant_members, block_pairs, hidden,
                     self.category_sources, self.position_sources, hidden_blocks,
                     native_categories=self.native_categories, block_pair_origins=pair_origins,
                     strict_categories={name for name, category in self.categories.items()
-                                       if flag(category.element, "StrictSearch", False)})
+                                       if flag(category.element, "StrictSearch", False)},
+                    group_layouts=self.group_layouts, group_modes=self.group_modes,
+                    category_runs=category_runs, ordered_categories=self.ordered_categories,
+                    ordered_pairs=self.ordered_pairs)
 
 
 def has_mod_adjuster(mods):
@@ -644,6 +751,67 @@ def read_category_layouts(menu):
             menu.category_layouts.update((key, (mod.location, order)) for key, order in orders.items())
 
 
+def parse_sidebar_order(source):
+    first_line = source.decode("utf-8-sig").partition("\n")[0]
+    if not first_line.startswith(SIDEBAR_ORDER_MARKER):
+        raise ValueError("Файл порядка категорий создан другим инструментом.")
+    order = json.loads(first_line.removeprefix(SIDEBAR_ORDER_MARKER))
+    if (not isinstance(order, list) or len(order) > MAX_BLOCK_POSITION
+            or any(not isinstance(key, str) or not key or key == ALL for key in order)
+            or len(set(order)) != len(order)):
+        raise ValueError("Недопустимый порядок категорий.")
+    return tuple(order)
+
+
+def sidebar_categories(categories, order):
+    ranks = {key: f"{SIDEBAR_SORT_PREFIX}{index:06d}" for index, key in enumerate(order)}
+    names = {ranks.get(key, key): key for key in categories if key != ALL}
+    return ([ALL] if ALL in categories else []) + [names[key] for key in category_order(names)]
+
+
+def read_sidebar_order(menu):
+    for mod in menu.mods:
+        if mod.location is None:
+            continue
+        for relative in (SIDEBAR_ORDER_PATH, SIDEBAR_SCRIPT_PATH):
+            path = mod.location / relative
+            try:
+                if mod.location.is_dir():
+                    if not path.is_file():
+                        continue
+                    raw = path.read_bytes()
+                else:
+                    with ZipFile(mod.location) as archive:
+                        try:
+                            raw = archive.read(relative.as_posix())
+                        except KeyError:
+                            continue
+                order = parse_sidebar_order(raw)
+            except (OSError, ValueError, BadZipFile):
+                menu.issues.append(str(path))
+                continue
+            menu.sidebar_order, menu.sidebar_source = order, mod.location
+            break
+
+
+def read_definitions(content, mods, survival, russian, *, group_target=None, group_layout=None, group_patch=None,
+                     overrides=None):
+    definitions = DefinitionMenu(content, survival)
+    definitions.read_source(content, russian)
+    for mod in mods:
+        if mod.location is not None:
+            definitions.read_source(mod.location, russian,
+                                    group_layout=group_layout if mod.location == group_target else None,
+                                    overrides=overrides)
+    if has_mod_adjuster(mods):
+        for mod in mods:
+            if mod.location is not None:
+                definitions.read_adjustments(mod.location,
+                                             group_patch=group_patch if mod.location == group_target else None,
+                                             overrides=overrides)
+    return definitions
+
+
 def load_menu(path, user_data):
     libraries = steam_libraries()
     content = next((library / "common" / "SpaceEngineers" / "Content" for library in libraries
@@ -657,15 +825,9 @@ def load_menu(path, user_data):
         language = next((node.findtext("Value/Value") for node in ET.parse(config).getroot().iter()
                          if node.findtext("Key") == "Language"), None)
         russian = language in (None, "4")
-    definitions = DefinitionMenu(content, survival)
-    definitions.read_source(content, russian)
-    for mod in mods:
-        if mod.location is not None:
-            definitions.read_source(mod.location, russian)
-    if has_mod_adjuster(mods):
-        for mod in mods:
-            if mod.location is not None:
-                definitions.read_adjustments(mod.location)
+    definitions = read_definitions(content, mods, survival, russian)
     menu = definitions.build(path, mods)
+    menu.content, menu.survival, menu.russian = content, survival, russian
     read_category_layouts(menu)
+    read_sidebar_order(menu)
     return menu

@@ -5,8 +5,9 @@ from tempfile import TemporaryDirectory
 
 from g_menu_editor import move_slots
 from mod_layout import DEFINITIONS, LEGACY_DEFINITIONS, write_changes
-from save_menu import (ALL, CATEGORY_LAYOUTS_PATH, COLUMNS, NATIVE_CATEGORY_FILE, DefinitionMenu, Menu, Mod,
-                       apply_category_layout, category_order, pack_all_blocks, read_category_layouts)
+from save_menu import (ALL, CATEGORY_LAYOUTS_PATH, COLUMNS, NATIVE_CATEGORY_FILE, SIDEBAR_ORDER_PATH,
+                       DefinitionMenu, Menu, Mod, apply_category_layout, category_order, pack_all_blocks,
+                       read_category_layouts, read_definitions, read_sidebar_order, sidebar_categories)
 
 
 class MenuPreviewTests(unittest.TestCase):
@@ -188,6 +189,286 @@ class MenuPreviewTests(unittest.TestCase):
             self.assertEqual(slots(reset, "Weapons"), slots(original, "Weapons"))
             self.assertFalse(reset.native_categories)
             self.assertFalse(ET.parse(local / "Data" / NATIVE_CATEGORY_FILE).findall("CubeBlocks/Definition"))
+
+    def test_game_group_spacing_preserves_other_categories(self):
+        source = ET.fromstring("""
+            <Definitions>
+              <CubeBlocks>
+                <Definition><Id Type="CubeBlock" Subtype="Tool"/><CubeSize>Large</CubeSize></Definition>
+                <Definition><Id Type="CubeBlock" Subtype="ToolT2"/><CubeSize>Large</CubeSize></Definition>
+                <Definition><Id Type="CubeBlock" Subtype="Standalone"/><CubeSize>Large</CubeSize></Definition>
+                <Definition><Id Type="CubeBlock" Subtype="Guard"/><CubeSize>Large</CubeSize></Definition>
+              </CubeBlocks>
+              <BlockVariantGroups><BlockVariantGroup>
+                <Id Type="BlockVariantGroup" Subtype="Tools"/>
+                <Blocks><Block Type="CubeBlock" Subtype="Tool"/><Block Type="CubeBlock" Subtype="ToolT2"/></Blocks>
+              </BlockVariantGroup></BlockVariantGroups>
+              <CategoryClasses>
+                <Category><Name>Tools</Name><ItemIds>
+                  <string>CubeBlock/Tool</string><string>CubeBlock/Standalone</string>
+                </ItemIds></Category>
+                <Category><Name>Other</Name><ItemIds>
+                  <string>CubeBlock/Tool</string><string>CubeBlock/Guard</string>
+                </ItemIds></Category>
+                <Category><Name>Shared</Name><ItemIds>
+                  <string>CubeBlock/Tool</string><string>CubeBlock/Guard</string>
+                </ItemIds></Category>
+              </CategoryClasses>
+            </Definitions>
+        """)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            local = root / "Layout"
+            local.mkdir()
+            mods = [Mod("ModAdjusterV2", "Adjuster", "3017795356", None), Mod("Layout", "Layout", "", local)]
+
+            def load():
+                builder = DefinitionMenu(root / "Content", survival=True)
+                builder.ingest(source, builder.content)
+                builder.read_source(local, russian=False)
+                builder.read_adjustments(local)
+                return builder.build(root / "World", mods)
+
+            def slots(menu, key):
+                return [slot.get("id") for slot in menu.grids[key]]
+
+            original = load()
+            tool, variant, standalone = slots(original, "Tools")
+            layout = [tool, variant, None, None, standalone]
+            write_changes(original, local, {}, root / "Storage",
+                          category_orders={"Tools": layout}, group_categories={"Tools": ("Guard", "direct")})
+            saved = load()
+            self.assertEqual(slots(saved, "Tools"), layout)
+            self.assertEqual(slots(saved, "Other"), slots(original, "Other"))
+            self.assertEqual(slots(saved, ALL), slots(original, ALL))
+            self.assertEqual(saved.variant_members, original.variant_members)
+            self.assertEqual(saved.native_categories, {"Tools": local})
+
+            layout.pop(2)
+            write_changes(saved, local, {}, root / "Storage", category_orders={"Tools": layout})
+            self.assertEqual(slots(load(), "Tools"), layout)
+
+            write_changes(load(), local, {}, root / "Storage", category_orders={"Tools": None})
+            reset = load()
+            self.assertEqual(slots(reset, "Tools"), slots(original, "Tools"))
+            self.assertFalse(reset.native_categories)
+
+            with_tail = [tool, variant, None, None, standalone]
+            shared = [tool, variant]
+            write_changes(reset, local, {}, root / "Storage", category_orders={"Tools": with_tail, "Shared": shared},
+                          group_categories={"Tools": ("Guard", "carrier"), "Shared": ("Guard", "stages")})
+            combined = load()
+            self.assertEqual(slots(combined, "Tools"), with_tail)
+            self.assertEqual(slots(combined, "Shared"), shared)
+            self.assertEqual(slots(combined, "Other"), slots(original, "Other"))
+            self.assertEqual(slots(combined, ALL), slots(original, ALL))
+            self.assertEqual(combined.variant_members, original.variant_members)
+
+    def test_saves_group_membership_and_sidebar_order_together(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            content = root / "Content"
+            layout_mod = root / "GroupLayout"
+            sidebar_mod = root / "SidebarLayout"
+            layout_mod.mkdir()
+            sidebar_mod.mkdir()
+            (content / "Data").mkdir(parents=True)
+            (content / "Data" / "Blocks.sbc").write_text("""
+                <Definitions>
+                  <CubeBlocks>
+                    <Definition><Id Type="OxygenGenerator" Subtype=""/><CubeSize>Large</CubeSize></Definition>
+                    <Definition><Id Type="CubeBlock" Subtype="T2"/><CubeSize>Large</CubeSize></Definition>
+                    <Definition><Id Type="CubeBlock" Subtype="T3"/><CubeSize>Large</CubeSize></Definition>
+                    <Definition><Id Type="CubeBlock" Subtype="Standalone"/><CubeSize>Large</CubeSize></Definition>
+                    <Definition><Id Type="CubeBlock" Subtype="Guard"/><CubeSize>Large</CubeSize></Definition>
+                  </CubeBlocks>
+                  <BlockVariantGroups><BlockVariantGroup>
+                    <Id Type="BlockVariantGroup" Subtype="Tools"/><Blocks>
+                      <Block Type="OxygenGenerator" Subtype=""/>
+                      <Block Type="CubeBlock" Subtype="T2"/><Block Type="CubeBlock" Subtype="T3"/>
+                    </Blocks>
+                  </BlockVariantGroup></BlockVariantGroups>
+                  <CategoryClasses>
+                    <Category><Name>Tools</Name><ItemIds>
+                      <string>OxygenGenerator/(null)</string><string>CubeBlock/Standalone</string>
+                    </ItemIds></Category>
+                    <Category><Name>Other</Name><ItemIds><string>CubeBlock/Guard</string></ItemIds></Category>
+                  </CategoryClasses>
+                </Definitions>
+            """, encoding="utf-8")
+            mods = [Mod("ModAdjusterV2", "", "3017795356", None),
+                    Mod("Group", "Group", "", layout_mod), Mod("Sidebar", "Sidebar", "", sidebar_mod)]
+
+            def load():
+                definitions = read_definitions(content, mods, True, False)
+                menu = definitions.build(root / "World", mods)
+                menu.content, menu.russian = content, False
+                read_category_layouts(menu)
+                read_sidebar_order(menu)
+                return menu
+
+            def slots(menu, key):
+                return [slot.get("id") for slot in menu.grids[key]]
+
+            def membership_edit(order):
+                edit = ET.Element("Category", name="Updated tools")
+                grid = ET.SubElement(edit, "Grid")
+                for tile in order:
+                    ET.SubElement(grid, "Slot", {"id": tile} if tile else {})
+                return {"Tools": edit}
+
+            original = load()
+            tool, t2, t3, standalone = slots(original, "Tools")
+            initial = [tool, t2, t3, None, standalone]
+            write_changes(original, layout_mod, {}, root / "Storage", category_orders={"Tools": initial},
+                          group_categories={"Tools": ("Guard", "stages")})
+            identifiers = ET.parse(layout_mod / "Data/ModAdjuster/WorldGMenuGroupRows.xml").findall("CubeBlocks/Definition/Id")
+            self.assertEqual([ident.get("Subtype") for ident in identifiers if ident.get("Type") == "OxygenGenerator"], [""])
+            write_changes(load(), sidebar_mod, {}, root / "Storage", sidebar_order=("Tools", "Other"))
+
+            revised = [tool, t3, None, None, standalone]
+            result = write_changes(load(), layout_mod, membership_edit(revised), root / "Storage",
+                                   category_orders={"Tools": revised}, sidebar_order=("Other", "Tools"))
+            self.assertFalse(result)
+            reopened = load()
+            self.assertEqual(slots(reopened, "Tools"), revised)
+            self.assertEqual(reopened.categories["Tools"], "Updated tools")
+            self.assertEqual(reopened.sidebar_order, ("Other", "Tools"))
+            self.assertEqual(reopened.sidebar_source, sidebar_mod)
+            self.assertFalse((layout_mod / SIDEBAR_ORDER_PATH).exists())
+
+            no_group_head = [t3, None, standalone]
+            result = write_changes(reopened, layout_mod, membership_edit(no_group_head), root / "Storage",
+                                   category_orders={"Tools": no_group_head}, sidebar_order=("Tools", "Other"))
+            self.assertFalse(result)
+            reopened = load()
+            self.assertEqual(slots(reopened, "Tools"), no_group_head)
+            self.assertEqual(reopened.category_layouts["Tools"][1], no_group_head)
+            self.assertEqual(reopened.sidebar_order, ("Tools", "Other"))
+            self.assertEqual(slots(reopened, "Other"), slots(original, "Other"))
+
+    def test_sidebar_order_round_trips_in_the_local_mod(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            local = root / "Mods" / "Layout"
+            local.mkdir(parents=True)
+            mods = [Mod("Layout", "Layout", "", local)]
+            categories = {ALL: "All Blocks", "Weapons": "Weapon Blocks", "Tools": "Tools",
+                          "Production": "Production"}
+            menu = Menu(root / "World", mods, categories, {}, [])
+            order = ("Production", "Tools", "Weapons")
+            write_changes(menu, local, {}, root / "Storage", sidebar_order=order)
+
+            reopened = Menu(menu.path, mods, categories, {}, [])
+            read_sidebar_order(reopened)
+            self.assertEqual(reopened.sidebar_order, order)
+            self.assertEqual(reopened.sidebar_source, local)
+            self.assertEqual(sidebar_categories(categories, reopened.sidebar_order), [ALL, *order])
+            self.assertTrue((local / SIDEBAR_ORDER_PATH).is_file())
+            self.assertFalse((local / "Data" / DEFINITIONS).exists())
+
+    def test_sidebar_migrates_to_existing_mod_script_assembly(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            local = root / "Mod"
+            local.mkdir()
+            mods = [Mod("Layout", "Layout", "", local)]
+            menu = Menu(root / "World", mods, {"Tools": "Tools", "Other": "Other"}, {}, [])
+            storage = root / "Storage"
+            standalone = local / "Data/Scripts/GMenuEditorCategoryOrder/CategoryOrder.cs"
+            write_changes(menu, local, {}, storage, sidebar_order=("Tools", "Other"))
+            self.assertIn(b"class CategoryOrder", standalone.read_bytes())
+            host = local / "Data" / "Scripts" / "Language.cs"
+            original = b"\xef\xbb\xbfnamespace Localization { class Existing {} }\r\n"
+            host.write_bytes(original)
+            read_sidebar_order(menu)
+            write_changes(menu, local, {}, storage)
+            self.assertFalse(standalone.exists())
+            self.assertTrue(host.read_bytes().startswith(original))
+            self.assertIn(b"class CategoryOrder", host.read_bytes())
+            write_changes(menu, local, {}, storage, sidebar_order=("Other", "Tools"))
+            after = host.read_bytes()
+            self.assertTrue(after.startswith(original))
+            self.assertEqual(after.count(b"class CategoryOrder"), 1)
+            self.assertLess(after.index(b'"Other"'), after.index(b'"Tools"'))
+            read_sidebar_order(menu)
+            self.assertEqual(menu.sidebar_order, ("Other", "Tools"))
+            write_changes(menu, local, {}, storage)
+            self.assertEqual(host.read_bytes(), after)
+
+    def test_saves_separate_rows_for_a_category_with_a_shared_group(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            content = root / "Content"
+            local = root / "Layout"
+            (content / "Data").mkdir(parents=True)
+            local.mkdir()
+            (content / "Data" / "Blocks.sbc").write_text("""
+                <Definitions>
+                  <CubeBlocks>
+                    <Definition><Id Type="CubeBlock" Subtype="Head"/><CubeSize>Large</CubeSize></Definition>
+                    <Definition><Id Type="CubeBlock" Subtype="Variant"/><CubeSize>Large</CubeSize></Definition>
+                    <Definition><Id Type="CubeBlock" Subtype="First"/><CubeSize>Large</CubeSize></Definition>
+                    <Definition><Id Type="CubeBlock" Subtype="Second"/><CubeSize>Large</CubeSize></Definition>
+                    <Definition><Id Type="CubeBlock" Subtype="Guard"/><CubeSize>Large</CubeSize></Definition>
+                    <Definition><Id Type="CubeBlock" Subtype="Producer"/><CubeSize>Large</CubeSize></Definition>
+                  </CubeBlocks>
+                  <BlockVariantGroups><BlockVariantGroup>
+                    <Id Type="BlockVariantGroup" Subtype="Shared"/><Blocks>
+                      <Block Type="CubeBlock" Subtype="Head"/><Block Type="CubeBlock" Subtype="Variant"/>
+                    </Blocks>
+                  </BlockVariantGroup></BlockVariantGroups>
+                  <CategoryClasses>
+                    <Category><Name>Automation</Name><StrictSearch>true</StrictSearch><ItemIds>
+                      <string>CubeBlock/Head</string><string>CubeBlock/Variant</string>
+                      <string>CubeBlock/First</string><string>CubeBlock/Second</string>
+                    </ItemIds></Category>
+                    <Category><Name>Production</Name><ItemIds>
+                      <string>CubeBlock/Head</string><string>CubeBlock/Producer</string>
+                    </ItemIds></Category>
+                    <Category><Name>SecondCategory</Name><StrictSearch>true</StrictSearch><ItemIds>
+                      <string>CubeBlock/Head</string><string>CubeBlock/First</string>
+                    </ItemIds></Category>
+                  </CategoryClasses>
+                </Definitions>
+            """, encoding="utf-8")
+            mods = [Mod("ModAdjusterV2", "", "3017795356", None), Mod("Layout", "", "", local)]
+
+            def load():
+                menu = read_definitions(content, mods, True, False).build(root / "World", mods)
+                menu.content, menu.russian = content, False
+                read_category_layouts(menu)
+                read_sidebar_order(menu)
+                return menu
+
+            def tiles(menu, key):
+                return [slot.get("id") for slot in menu.grids[key]]
+
+            menu = load()
+            head, variant, first, second = tiles(menu, "Automation")
+            producer = next(tile for tile in tiles(menu, "Production") if tile.endswith("/Producer"))
+            production = [head, variant, None, producer]
+            result = write_changes(menu, local, {}, root / "Storage", category_orders={"Production": production},
+                                   group_categories={"Production": ("Guard", "stages")})
+            self.assertFalse(result)
+            menu = load()
+            automation = [head, variant, second, None, first]
+            second_category = [head, None, None, first]
+            write_changes(menu, local, {}, root / "Storage",
+                          category_orders={"Automation": automation, "SecondCategory": second_category})
+            reopened = load()
+            self.assertEqual(tiles(reopened, "Automation"), automation)
+            self.assertEqual(tiles(reopened, "Production"), production)
+            self.assertEqual(tiles(reopened, "SecondCategory"), second_category)
+            with self.assertRaises(ValueError):
+                write_changes(reopened, local, {}, root / "Storage",
+                              category_orders={"SecondCategory": [first, head]})
+            self.assertEqual(tiles(load(), "SecondCategory"), second_category)
+            self.assertEqual(tiles(reopened, ALL), tiles(menu, ALL))
+            self.assertEqual(reopened.native_categories["Automation"], local)
+            adjusted = [head, second, None, first, variant]
+            write_changes(reopened, local, {}, root / "Storage", category_orders={"Automation": adjusted})
+            self.assertEqual(tiles(load(), "Automation"), adjusted)
 
     def test_move_non_adjacent_tiles_together_preserves_their_order(self):
         slots = ["A", "B", "C", "D", "E"]

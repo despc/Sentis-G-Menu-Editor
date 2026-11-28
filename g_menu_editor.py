@@ -15,7 +15,7 @@ from zipfile import BadZipFile, ZipFile
 
 from mod_layout import CUSTOM, local_targets, write_changes
 from research_menu import ResearchEditor
-from save_menu import ALL, MAX_BLOCK_POSITION, apply_category_layout, load_menu, saved_worlds
+from save_menu import ALL, MAX_BLOCK_POSITION, apply_category_layout, load_menu, saved_worlds, sidebar_categories
 
 STORAGE = Path(os.environ["APPDATA"]) / "SpaceEngineers" / "Storage" / "SentisGMenu"
 CELL_W, CELL_H = 94, 101
@@ -182,6 +182,8 @@ class Editor:
         self.base, self.grids, self.catalog, self.edits = {}, {}, {}, {}
         self.category_catalogs = {}
         self.category_drafts = {}
+        self.sidebar_order_draft = None
+        self.category_drag = None
         self.category, self.anchor, self.drag = None, None, None
         self.selection = set()
         self.variant_members, self.variant_sizes = {}, {}
@@ -221,6 +223,15 @@ class Editor:
         scroll.pack(side="right", fill="y")
         self.categories.pack(side="left", fill="both", expand=True)
         self.categories.bind("<<ListboxSelect>>", self.select_category)
+        self.categories.bind("<ButtonPress-1>", self.start_category_drag)
+        self.categories.bind("<B1-Motion>", self.move_category_drag)
+        self.categories.bind("<ButtonRelease-1>", self.finish_category_drag)
+        move_buttons = ttk.Frame(sidebar)
+        move_buttons.pack(fill="x", pady=(5, 0))
+        self.edit_button(move_buttons, "Выше", lambda: self.move_selected_category(-1)).pack(
+            side="left", fill="x", expand=True, padx=(0, 2))
+        self.edit_button(move_buttons, "Ниже", lambda: self.move_selected_category(1)).pack(
+            side="left", fill="x", expand=True, padx=(2, 0))
         for title, command in (
             ("Создать категорию", self.create_category), ("Переименовать", self.rename_category),
             ("Удалить категорию", self.delete_category), ("Восстановить категорию", self.restore_category),
@@ -328,6 +339,7 @@ class Editor:
             return
         self.world, self.layout_target = source, None
         self.category_drafts.clear()
+        self.sidebar_order_draft = None
         self.edits, self.undo, self.dirty = {}, [], False
         self.progress.set_source(source.research)
         self.reload()
@@ -403,9 +415,13 @@ class Editor:
         return (edit.get("name") if edit is not None else None) or self.base.get(category, category)
 
     def refresh_categories(self, preferred):
-        self.category_ids = [key for key in dict.fromkeys([ALL, *self.base, *self.edits])
-                             if (key in self.base or key.startswith(CUSTOM)) and
-                             (key not in self.edits or self.edits[key].get("hidden") != "true")]
+        visible = [key for key in dict.fromkeys([ALL, *self.base, *self.edits])
+                   if (key in self.base or key.startswith(CUSTOM))
+                   and (key not in self.edits or self.edits[key].get("hidden") != "true")]
+        order = self.sidebar_order_draft
+        if order is None and self.world is not None:
+            order = self.world.sidebar_order
+        self.category_ids = sidebar_categories(visible, order) if order else visible
         self.categories.delete(0, "end")
         for key in self.category_ids:
             suffix = "" if key in self.grids or key.startswith(CUSTOM) else "  ·"
@@ -424,6 +440,71 @@ class Editor:
             if category != self.category:
                 self.category = category
                 self.update_grid()
+
+    def category_at(self, y):
+        if not self.category_ids:
+            return None
+        return self.categories.nearest(y)
+
+    def start_category_drag(self, event):
+        self.category_drag = None
+        index = self.category_at(event.y)
+        if not self.can_edit or index is None:
+            return
+        key = self.category_ids[index]
+        bounds = self.categories.bbox(index)
+        if key != ALL and bounds and bounds[1] <= event.y < bounds[1] + bounds[3]:
+            self.category_drag = key, event.y
+
+    def move_category_drag(self, event):
+        if self.category_drag is None:
+            return
+        _, start_y = self.category_drag
+        if abs(event.y - start_y) >= 5:
+            height = self.categories.winfo_height()
+            if event.y < 8:
+                self.categories.yview_scroll(-1, "units")
+            elif event.y > height - 8:
+                self.categories.yview_scroll(1, "units")
+            index = self.category_at(event.y)
+            if index is not None:
+                self.categories.selection_clear(0, "end")
+                first = 1 if self.category_ids[0] == ALL else 0
+                self.categories.selection_set(max(first, index))
+        return "break"
+
+    def finish_category_drag(self, event):
+        drag, self.category_drag = self.category_drag, None
+        if drag is None:
+            return
+        key, start_y = drag
+        if abs(event.y - start_y) >= 5:
+            index = self.category_at(event.y)
+            if not (index is not None and 0 <= event.x < self.categories.winfo_width()
+                    and self.move_category(key, index)):
+                self.refresh_categories(key)
+            return "break"
+
+    def move_selected_category(self, step):
+        if self.category in self.category_ids:
+            self.move_category(self.category, self.category_ids.index(self.category) + step)
+
+    def move_category(self, key, index):
+        if not self.can_edit or key == ALL or key not in self.category_ids:
+            return False
+        first = 1 if self.category_ids[0] == ALL else 0
+        index = max(first, min(index, len(self.category_ids) - 1))
+        source = self.category_ids.index(key)
+        if source == index:
+            return False
+
+        self.remember()
+        order = self.category_ids.copy()
+        order.insert(index, order.pop(source))
+        self.sidebar_order_draft = tuple(category for category in order if category != ALL)
+        self.refresh_categories(key)
+        self.status.set("Сохраните раскладку, чтобы применить порядок категорий в игре.")
+        return True
 
     def update_grid(self):
         self.cancel_variant_drag()
@@ -494,13 +575,14 @@ class Editor:
         return self.edits[category]
 
     def remember(self):
-        self.undo.append((copy.deepcopy(self.edits), self.category_drafts.copy(), self.category, self.dirty))
+        self.undo.append((copy.deepcopy(self.edits), self.category_drafts.copy(),
+                          self.sidebar_order_draft, self.category, self.dirty))
         self.undo = self.undo[-30:]
         self.dirty = True
 
     def undo_action(self):
         if self.can_edit and self.undo:
-            self.edits, self.category_drafts, category, self.dirty = self.undo.pop()
+            self.edits, self.category_drafts, self.sidebar_order_draft, category, self.dirty = self.undo.pop()
             self.refresh_categories(category)
 
     def save(self):
@@ -509,6 +591,14 @@ class Editor:
         targets = local_targets(self.world, self.user_data)
         owners = {self.world.native_categories[key] for key in self.category_drafts
                   if key in self.world.native_categories}
+        if (not owners and not (self.edits or self.category_drafts)
+                and self.sidebar_order_draft is not None and self.world.sidebar_source is not None):
+            owners.add(self.world.sidebar_source)
+        if len(owners) > 1:
+            messagebox.showerror("Сохранение G-меню",
+                                 "Изменённые раскладки хранятся в разных модах. Сохраните их по очереди.",
+                                 parent=self.window)
+            return
         if owners:
             owner = next(iter(owners))
             if not any(mod.location == owner for mod in targets):
@@ -525,15 +615,19 @@ class Editor:
                       lambda location: self.save_to_mod(Path(location)))
 
     def save_to_mod(self, target):
-        changes_game = bool(self.edits or self.world.native_categories.keys() & self.category_drafts.keys())
+        changes_game = (self.sidebar_order_draft is not None or bool(
+            self.edits or self.category_drafts))
         try:
-            write_changes(self.world, target, self.edits, self.storage, category_orders=self.category_drafts)
+            editor_only_rows = write_changes(self.world, target, self.edits, self.storage,
+                                             category_orders=self.category_drafts,
+                                             sidebar_order=self.sidebar_order_draft)
         except (OSError, ValueError, ET.ParseError) as error:
             self.layout_target = None
             messagebox.showerror("Сохранение G-меню", str(error), parent=self.window)
             return
         self.layout_target = target
         self.category_drafts.clear()
+        self.sidebar_order_draft = None
         self.edits, self.undo, self.dirty = {}, [], False
         try:
             self.world = load_menu(self.world.path, self.user_data)
@@ -541,8 +635,12 @@ class Editor:
             messagebox.showerror("Раскладка записана", f"Не удалось перечитать моды.\n{error}", parent=self.window)
             return
         self.reload()
-        self.status.set("Изменения записаны в локальный мод. Повторно загрузите мир." if changes_game else
-                        "Порядок категорий сохранён для редактора.")
+        if editor_only_rows:
+            names = ", ".join(self.name(key) for key in editor_only_rows)
+            self.status.set(f"Правки сохранены. Состав применится в игре, ряды сохранены для редактора — {names}.")
+        else:
+            self.status.set("Изменения записаны в локальный мод. Повторно загрузите мир." if changes_game else
+                            "Порядок категорий сохранён для редактора.")
 
     def show_tab_footer(self, _event):
         if self.tabs.select() == str(self.progress):
@@ -645,7 +743,9 @@ class Editor:
 
     def record_slots(self):
         self.close_variant_popup()
-        if (self.current_category_layout() is not None
+        if ((self.category != ALL and any(self.slots)
+             and all(tile is None or tile.startswith(("cube:", "group:")) for tile in self.slots))
+                or self.current_category_layout() is not None
                 or (self.world is not None and self.category in self.world.native_categories
                     and self.category not in self.category_drafts)):
             self.category_drafts[self.category] = self.slots.copy()
@@ -667,9 +767,7 @@ class Editor:
             self.category_drafts[self.category] = self.slots.copy()
             self.update_grid_title()
             self.redraw()
-            self.status.set("Сохраните раскладку, чтобы применить порядок в игре." if
-                            self.category in self.world.native_categories else
-                            "Сохраните раскладку, чтобы запомнить порядок в редакторе.")
+            self.status.set("Сохраните раскладку, чтобы записать порядок в подключённый мод.")
 
     def select_slot(self, index):
         self.anchor = index
