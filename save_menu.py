@@ -3,11 +3,13 @@ import re
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from dataclasses import dataclass, field
+from functools import cmp_to_key
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
 ALL = "$all"
 COLUMNS = 10
+MAX_BLOCK_POSITION = 10_000
 WORKSHOP_APP = "244850"
 FORCED = ("ShipWeapons", "ShipTools", "Weapons", "Tools", "CharacterWeapons", "CharacterTools", "CharacterAnimations", "Groups")
 RESEARCH_SECTIONS = {"ResearchGroups", "ResearchBlocks"}
@@ -129,7 +131,7 @@ def definition_id(node):
 
 
 def pair_name(node, key):
-    return node.findtext("BlockPairName") or key.partition("/")[2]
+    return node.findtext("BlockPairName", node.findtext("DisplayName") or key.partition("/")[2])
 
 
 def flag(node, key, default=True):
@@ -172,12 +174,76 @@ def merge_fields(before, patch):
     return element
 
 
-def best_block(keys, blocks):
-    return min(keys, key=lambda key: blocks[key].element.findtext("CubeSize") != "Large")
-
-
 def tile_id(kind, key):
     return f"{kind}:MyObjectBuilder_{key}"
+
+
+def category_order(names):
+    remaining = [name for name in names if name not in FORCED]
+    if os.name == "nt":
+        from ctypes import WinDLL, c_int, c_long, c_wchar_p, c_void_p
+
+        # The game uses a culture-sensitive SortedDictionary for category IDs.
+        compare = WinDLL("kernel32").CompareStringEx
+        compare.argtypes = (c_wchar_p, c_long, c_wchar_p, c_int, c_wchar_p, c_int,
+                            c_void_p, c_void_p, c_void_p)
+
+        def compare_names(left, right):
+            result = compare(None, 0, left, -1, right, -1, None, None, None)
+            return result - 2 if result else (left > right) - (left < right)
+
+        remaining.sort(key=cmp_to_key(compare_names))
+    else:
+        remaining.sort(key=lambda name: name.casefold().replace("_", "\x01"))
+    return [name for name in FORCED if name in names] + remaining
+
+
+def pack_all_blocks(entries):
+    row_counts = defaultdict(int)
+    for _, (_, row) in entries:
+        if 0 <= row < MAX_BLOCK_POSITION // COLUMNS:
+            row_counts[row] += 1
+    offsets = {}
+    overflow = 0
+    for row in range(max(row_counts, default=-1) + 1):
+        offsets[row] = overflow
+        overflow += max(0, (row_counts[row] - 1) // COLUMNS)
+
+    positions = {}
+    size = 0
+
+    def first_free(start_row):
+        index = min(size, start_row * COLUMNS)
+        while index in positions:
+            index += 1
+        return index
+
+    for tile, (column, row) in entries:
+        if row < 0:
+            index = first_free((-row - 1) * 6)
+        elif 0 <= column and row in offsets:
+            row += offsets[row]
+            index = row * COLUMNS + column
+            if index >= MAX_BLOCK_POSITION:
+                continue
+            if index in positions:
+                # A later tile claims its requested slot. The displaced tile
+                # looks for the first free slot starting in that same row.
+                moved = first_free(index // COLUMNS)
+                positions[moved] = positions[index]
+                size = max(size, moved + 1)
+        else:
+            continue
+        positions[index] = tile
+        size = max(size, index + 1)
+
+    slots = []
+    for start in range(0, size, COLUMNS):
+        row_items = [positions[index] for index in range(start, start + COLUMNS) if index in positions]
+        if row_items:
+            slots.extend(row_items)
+            slots.extend([None] * (COLUMNS - len(row_items)))
+    return slots
 
 
 class DefinitionMenu:
@@ -276,6 +342,9 @@ class DefinitionMenu:
                             continue
                         element = merge_fields(previous.element, element)
                         icons = icons or previous.icons
+                        if tag == "CubeBlocks" and element.find("BlockPairName") is None:
+                            # The game resolves the fallback before a mod can change DisplayName.
+                            ET.SubElement(element, "BlockPairName").text = pair_name(previous.element, key)
                     table[key] = Definition(element, icons)
 
     def read_source(self, location, russian):
@@ -401,44 +470,25 @@ class DefinitionMenu:
                     ET.SubElement(slot, "Icon").text = icon
             return doc
 
-        def align(slots):
-            slots.extend([None] * (-len(slots) % COLUMNS))
-
-        all_pairs = defaultdict(list)
-        for key, block in self.blocks.items():
-            # The unfiltered menu admits public standalone pairs even with GuiVisible=false.
-            on_menu = grouped.get(key, key) == key
-            if key in visible_blocks and on_menu:
-                all_pairs[pair_name(block.element, key)].append(key)
-        positioned, tail = {}, []
-        for pair, keys in all_pairs.items():
-            tile = block_tile(best_block(keys, self.blocks))
-            x, y = self.positions.get(pair, (-1, -1))
-            index = y * COLUMNS + x
-            if x >= 0 and y >= 0 and 0 <= index < 10_000 and index not in positioned:
-                positioned[index] = tile
-            else:
-                tail.append(tile)
-        slots = []
-        for start in range(0, max(positioned, default=-1) + 1, COLUMNS):
-            row = [positioned.get(index) for index in range(start, start + COLUMNS)]
-            if any(row):
-                slots.extend(row)
-        while slots and slots[-1] is None:
-            slots.pop()
-        if slots and tail:
-            align(slots)
-        grids = {ALL: grid(ALL, slots + tail)}
+        entries = []
+        for pair, keys in pairs.items():
+            key = next((key for key in keys if flag(self.blocks[key].element, "Public")), None)
+            if key not in visible_blocks or grouped.get(key, key) != key:
+                continue
+            position = self.positions.get(pair)
+            if position is None:
+                primary = grouped.get(keys[0], keys[0])
+                primary_pair = pair_name(self.blocks[primary].element, primary)
+                position = self.positions.get(primary_pair, (-1, -1))
+            entries.append((block_tile(key), position))
+        grids = {ALL: grid(ALL, pack_all_blocks(entries))}
         names = {ALL: self.texts.get("DisplayName_Category_AllBlocks", "Все блоки")}
-
-        def category_rank(key):
-            return (0, FORCED.index(key)) if key in FORCED else (1, key)
 
         subtypes = defaultdict(list)
         for key in (*self.blocks, *self.items):
             subtypes[key.partition("/")[2]].append(key)
 
-        for name in sorted(self.categories, key=category_rank):
+        for name in category_order(self.categories):
             category = self.categories[name]
             if not flag(category.element, "IsBlockCategory") or (not self.survival and not flag(category.element, "ShowInCreative")):
                 continue
