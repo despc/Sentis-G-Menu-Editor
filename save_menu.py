@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import xml.etree.ElementTree as ET
@@ -10,6 +11,12 @@ from zipfile import BadZipFile, ZipFile
 ALL = "$all"
 COLUMNS = 10
 MAX_BLOCK_POSITION = 10_000
+HIDDEN_BLOCK_POSITION = (-1, 0)
+CATEGORY_LAYOUTS_PATH = Path("Data") / "GMenuEditorCategoryLayouts.json"
+NATIVE_CATEGORY_FILE = "00_GMenuEditorNativeCategoryOrder.sbc"
+NATIVE_CATEGORY_ID = "CubeBlock/GMenuEditorNativeSlot_"
+ADJUSTMENTS = "WorldGMenuCategories.xml"
+LEGACY_ADJUSTMENTS = "ZZZ_GMenuEditor.xml"
 WORKSHOP_APP = "244850"
 FORCED = ("ShipWeapons", "ShipTools", "Weapons", "Tools", "CharacterWeapons", "CharacterTools", "CharacterAnimations", "Groups")
 RESEARCH_SECTIONS = {"ResearchGroups", "ResearchBlocks"}
@@ -49,12 +56,18 @@ class Menu:
     hidden_layout: dict[str, str] = field(default_factory=dict)
     category_sources: dict[str, set[Path]] = field(default_factory=dict)
     position_sources: dict[str, Path] = field(default_factory=dict)
+    hidden_blocks: ET.Element | None = None
+    category_layouts: dict[str, tuple[Path, list[str | None] | None]] = field(default_factory=dict)
+    native_categories: dict[str, Path] = field(default_factory=dict)
+    block_pair_origins: dict[str, Path | None] = field(default_factory=dict)
+    strict_categories: set[str] = field(default_factory=set)
 
 
 @dataclass
 class Definition:
     element: ET.Element
     icons: tuple[str, ...]
+    origin: Path | None = None
 
 
 @dataclass
@@ -258,6 +271,7 @@ class DefinitionMenu:
         self.hidden_layout = set()
         self.category_sources = defaultdict(set)
         self.position_sources = {}
+        self.native_categories = {}
 
     def icon_paths(self, element, location):
         icons = []
@@ -336,8 +350,8 @@ class DefinitionMenu:
                     else:
                         continue
                     icons = self.icon_paths(element, location)
+                    previous = table.get(key)
                     if patch:
-                        previous = table.get(key)
                         if previous is None:
                             continue
                         element = merge_fields(previous.element, element)
@@ -345,7 +359,7 @@ class DefinitionMenu:
                         if tag == "CubeBlocks" and element.find("BlockPairName") is None:
                             # The game resolves the fallback before a mod can change DisplayName.
                             ET.SubElement(element, "BlockPairName").text = pair_name(previous.element, key)
-                    table[key] = Definition(element, icons)
+                    table[key] = Definition(element, icons, previous.origin if previous is not None else source)
 
     def read_source(self, location, russian):
         try:
@@ -354,6 +368,8 @@ class DefinitionMenu:
                     root = xml_document(read)
                     if root is not None:
                         source = location / name if location.is_dir() else location
+                        if Path(name).name == NATIVE_CATEGORY_FILE and (category := root.get("GMenuEditorCategory")):
+                            self.native_categories[category] = location
                         self.ingest(root, location, source=source)
                 except (ET.ParseError, OSError):
                     self.issues.append(f"{location} / {name}")
@@ -391,7 +407,7 @@ class DefinitionMenu:
             try:
                 adjustment = ET.parse(data / name).getroot()
                 self.ingest(adjustment, location, patch=True, source=data / name)
-                if name == "ZZZ_GMenuEditor.xml":
+                if name in (ADJUSTMENTS, LEGACY_ADJUSTMENTS):
                     for category in adjustment.findall("CategoryClasses/Category"):
                         key = category.findtext("Name")
                         if category.findtext("IsBlockCategory") == "false":
@@ -406,14 +422,24 @@ class DefinitionMenu:
         return self.texts.get(name, name)
 
     def build(self, path, mods):
-        visible_blocks = {key for key, block in self.blocks.items() if visible(block.element, self.survival)}
+        visible_blocks = {key for key, block in self.blocks.items()
+                          if visible(block.element, self.survival) and not flag(block.element, "IsInventoryItem", False)}
+        spacers = {key for key, block in self.blocks.items()
+                   if key.startswith(NATIVE_CATEGORY_ID) and flag(block.element, "Public")}
         ordered_keys = sorted(
             (key for key, block in self.blocks.items() if flag(block.element, "Enabled")),
             key=lambda key: self.blocks[key].element.findtext("CubeSize") != "Large",
         )
-        pairs = defaultdict(list)
+        by_size = defaultdict(dict)
+        pair_origins = {}
         for key in ordered_keys:
-            pairs[pair_name(self.blocks[key].element, key)].append(key)
+            definition = self.blocks[key]
+            pair = pair_name(definition.element, key)
+            size = definition.element.findtext("CubeSize", "Large")
+            by_size[pair][size] = key
+            if size == "Large" and not key.startswith(NATIVE_CATEGORY_ID):
+                pair_origins.setdefault(pair, definition.origin)
+        pairs = {pair: list(keys.values()) for pair, keys in by_size.items()}
 
         groups, grouped, group_icons, stages = {}, {}, {}, {}
         for variant in self.variants.values():
@@ -439,7 +465,8 @@ class DefinitionMenu:
                                    and self.blocks[key].element.findtext("CubeSize") == size), None))
             ]
             first_key = keys[0]
-            primary = first_key if not paired or first_key in paired else paired[0]
+            primary = first_key if not paired or first_key in paired else next(
+                (key for key in paired if key in keys), first_key)
             groups[primary] = list(dict.fromkeys(keys))
             for owner in stage_owners:
                 size = self.blocks[owner].element.findtext("CubeSize")
@@ -472,7 +499,8 @@ class DefinitionMenu:
 
         entries = []
         for pair, keys in pairs.items():
-            key = next((key for key in keys if flag(self.blocks[key].element, "Public")), None)
+            key = next((key for key in keys if flag(self.blocks[key].element, "Public")
+                        and not flag(self.blocks[key].element, "IsInventoryItem", False)), None)
             if key not in visible_blocks or grouped.get(key, key) != key:
                 continue
             position = self.positions.get(pair)
@@ -482,6 +510,7 @@ class DefinitionMenu:
                 position = self.positions.get(primary_pair, (-1, -1))
             entries.append((block_tile(key), position))
         grids = {ALL: grid(ALL, pack_all_blocks(entries))}
+        hidden_blocks = grid(ALL, [tile for tile, position in entries if position == HIDDEN_BLOCK_POSITION])
         names = {ALL: self.texts.get("DisplayName_Category_AllBlocks", "Все блоки")}
 
         subtypes = defaultdict(list)
@@ -504,6 +533,8 @@ class DefinitionMenu:
             selected = []
             if flag(category.element, "SearchBlocks"):
                 def matches_category(key):
+                    if key in spacers:
+                        return strict and key in matches
                     if key not in visible_blocks:
                         return False
                     block = self.blocks[key].element
@@ -513,18 +544,19 @@ class DefinitionMenu:
                     return not strict and any(member in matches for member in stages.get(key, ()))
 
                 matching_pairs = [
-                    [key for key in keys if key in visible_blocks]
+                    [key for key in keys if key in visible_blocks or key in spacers]
                     for keys in pairs.values() if any(matches_category(key) for key in keys)
                 ]
                 already_selected = {key for keys in matching_pairs for key in keys}
                 for keys in matching_pairs:
                     primary = keys[0]
-                    selected.append(primary)
+                    selected.append(None if primary in spacers else primary)
                     if not strict:
                         selected.extend(member for member in stages.get(primary, ())
                                         if member in visible_blocks and member not in already_selected)
-                selected = list(dict.fromkeys(selected))
-            entries.extend(block_tile(key) for key in selected)
+                if None not in selected:
+                    selected = list(dict.fromkeys(selected))
+            entries.extend(block_tile(key) if key is not None else None for key in selected)
             if entries:
                 names[name] = self.display_name(category.element, name)
                 grids[name] = grid(name, list(entries) if None in entries else list(dict.fromkeys(entries)))
@@ -546,7 +578,8 @@ class DefinitionMenu:
             self.research_groups, self.research_rules, self.research_origins,
             {key: (self.display_name(block.element, key.partition("/")[2]), str(self.content),
                    block.icons, block.element.findtext("CubeSize", ""))
-             for key, block in self.blocks.items() if flag(block.element, "Enabled")},
+             for key, block in self.blocks.items()
+             if flag(block.element, "Enabled") and not key.startswith(NATIVE_CATEGORY_ID)},
             targets,
         )
         variant_members = {}
@@ -556,14 +589,59 @@ class DefinitionMenu:
             if member_tiles:
                 for member in members:
                     variant_members[tile_id("group", member)] = member_tiles
-        block_pairs = {key: pair for pair, keys in pairs.items() for key in keys}
+        block_pairs = {key: pair_name(self.blocks[key].element, key) for key in ordered_keys
+                       if not key.startswith(NATIVE_CATEGORY_ID)}
         hidden = {key: self.display_name(self.categories[key].element, key) for key in self.hidden_layout
                   if key in self.categories and not flag(self.categories[key].element, "IsBlockCategory")}
-        return Menu(path, mods, names, grids, self.issues, research, variant_members, block_pairs, hidden, self.category_sources, self.position_sources)
+        return Menu(path, mods, names, grids, self.issues, research, variant_members, block_pairs, hidden,
+                    self.category_sources, self.position_sources, hidden_blocks,
+                    native_categories=self.native_categories, block_pair_origins=pair_origins,
+                    strict_categories={name for name, category in self.categories.items()
+                                       if flag(category.element, "StrictSearch", False)})
 
 
 def has_mod_adjuster(mods):
     return any(mod.id == "3017795356" or "modadjusterv2" in "".join(mod.name.casefold().split()) for mod in mods)
+
+
+def parse_category_layouts(data):
+    layouts = json.loads(data)
+    if not isinstance(layouts, dict):
+        raise ValueError("Ожидался объект с раскладками категорий.")
+    for key, order in layouts.items():
+        if key == ALL or (order is not None and (
+            not isinstance(order, list) or len(order) > MAX_BLOCK_POSITION
+            or any(tile is not None and not isinstance(tile, str) for tile in order)
+        )):
+            raise ValueError(f"Недопустимая раскладка категории {key}.")
+    return layouts
+
+
+def apply_category_layout(slots, order):
+    remaining = set(slots) - {None}
+    ordered = []
+    for tile in order:
+        if tile is None:
+            ordered.append(None)
+        elif tile in remaining:
+            ordered.append(tile)
+            remaining.remove(tile)
+    ordered.extend(tile for tile in slots if tile in remaining)
+    return ordered
+
+
+def read_category_layouts(menu):
+    for mod in menu.mods:
+        if mod.location is None or not mod.location.is_dir():
+            continue
+        path = mod.location / CATEGORY_LAYOUTS_PATH
+        if path.is_file():
+            try:
+                orders = parse_category_layouts(path.read_bytes())
+            except (OSError, ValueError):
+                menu.issues.append(str(path))
+                continue
+            menu.category_layouts.update((key, (mod.location, order)) for key, order in orders.items())
 
 
 def load_menu(path, user_data):
@@ -588,4 +666,6 @@ def load_menu(path, user_data):
         for mod in mods:
             if mod.location is not None:
                 definitions.read_adjustments(mod.location)
-    return definitions.build(path, mods)
+    menu = definitions.build(path, mods)
+    read_category_layouts(menu)
+    return menu
