@@ -173,7 +173,7 @@ class ResearchProject:
 
     def remove_group(self, group):
         if not self.source.editable:
-            raise ValueError("Для сохранения нужен локальный ModPack 2.")
+            raise ValueError("Для сохранения нужны локальные файлы исследований.")
         self.remember()
         del self.groups[group]
         for block in self.unlocks(group):
@@ -214,7 +214,7 @@ class ResearchProject:
 
     def move_record(self, section, key, neighbor):
         if not self.owned(section, key) or not self.owned(section, neighbor):
-            raise ValueError("Порядок этой пары задан в ванильных файлах или другом моде. Связи можно править в ModPack 2.")
+            raise ValueError("Порядок этой пары задан в другом моде или игре. Связи можно править в локальном моде.")
         table = self.groups if section == GROUPS else self.rules
         keys = list(table)
         a, b = keys.index(key), keys.index(neighbor)
@@ -371,9 +371,9 @@ class ResearchEditor(ttk.Frame):
             button.state(["!disabled"] if enabled else ["disabled"])
         self.render_tree()
         if enabled:
-            self.status.set("Правки сохраняются в локальный ModPack 2.")
+            self.status.set("Правки сохраняются в файлы локального мода.")
         elif self.project:
-            self.status.set("Редактирование доступно для локального ModPack 2.")
+            self.status.set("Для редактирования нужны отдельные локальные файлы групп и разблокировок.")
         else:
             self.status.set("Выберите сохранение, чтобы открыть дерево прогресса.")
 

@@ -1,12 +1,10 @@
 import base64
 import copy
-import hashlib
 import io
 import math
 import os
 import struct
 import sys
-import tempfile
 import tkinter as tk
 import uuid
 import xml.etree.ElementTree as ET
@@ -15,11 +13,11 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from zipfile import BadZipFile, ZipFile
 
+from mod_layout import CUSTOM, local_targets, write_changes
 from research_menu import ResearchEditor
-from save_menu import PRIMARY_SAVE, load_menu, saved_worlds
+from save_menu import load_menu, saved_worlds
 
 ALL = "$all"
-CUSTOM = "sentis-editor-"
 STORAGE = Path(os.environ["APPDATA"]) / "SpaceEngineers" / "Storage" / "SentisGMenu"
 CELL_W, CELL_H = 94, 101
 LEFT = 32
@@ -38,31 +36,6 @@ class VariantDropdown:
     first: int = 0
     rows: int = 0
     bounds: tuple[float, float, float, float] | None = None
-
-
-def snapshot_path(storage, category):
-    return storage / (hashlib.sha256(category.encode("utf-8")).hexdigest() + ".xml")
-
-
-def read_xml(path, default):
-    return ET.parse(path).getroot() if path.is_file() else ET.Element(default)
-
-
-def write_xml(path, root):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            ET.indent(root)
-            ET.ElementTree(root).write(stream, encoding="utf-8", xml_declaration=True)
-        except Exception:
-            stream.close()
-            temporary.unlink(missing_ok=True)
-            raise
-    try:
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def move_slot(slots, source, target):
@@ -166,12 +139,13 @@ class Editor:
         self.window, self.storage = window, storage
         self.user_data = storage.parent.parent
         self.worlds = saved_worlds(self.user_data)
-        self.default_world = next((path for path in self.worlds if path.name.casefold() == PRIMARY_SAVE), None)
+        self.default_world = self.worlds[0] if len(self.worlds) == 1 else None
         self.world = None
-        self.can_edit = True
+        self.can_edit = False
+        self.layout_target = None
         self.edit_buttons = []
         self.icons = IconCache(storage)
-        window.title("Sentis V5.1 · Редактор G-меню")
+        window.title("Редактор G-меню Space Engineers")
         window.geometry("1320x820")
         window.minsize(760, 520)
         window.configure(bg=BG)
@@ -192,7 +166,6 @@ class Editor:
                       foreground=[("selected", TEXT), ("!selected", TEXT)])
         self.base, self.grids, self.catalog, self.edits = {}, {}, {}, {}
         self.category_catalogs = {}
-        self.snapshot_version = None
         self.category, self.selected, self.drag = None, None, None
         self.variant_members, self.variant_sizes = {}, {}
         self.variant_popup, self.variant_drag = None, None
@@ -201,11 +174,11 @@ class Editor:
 
         top = ttk.Frame(window, padding=(14, 10))
         top.pack(fill="x")
-        ttk.Label(top, text="G-меню · Sentis V5.1", style="Title.TLabel").pack(side="left")
+        ttk.Label(top, text="Редактор G-меню", style="Title.TLabel").pack(side="left")
         self.edit_button(top, "Сохранить раскладку", self.save).pack(side="right", padx=3)
         ttk.Button(top, text="Сохранение…", command=self.choose_world).pack(side="right", padx=3)
         ttk.Button(top, text="Моды", command=self.show_mods).pack(side="right", padx=3)
-        ttk.Button(top, text="Обновить снимок игры", command=self.reload).pack(side="right", padx=3)
+        ttk.Button(top, text="Перечитать файлы модов", command=self.reload_world).pack(side="right", padx=3)
         ttk.Button(top, text="Отменить", command=self.undo_active).pack(side="right", padx=3)
 
         self.tabs = ttk.Notebook(window)
@@ -231,10 +204,6 @@ class Editor:
         scroll.pack(side="right", fill="y")
         self.categories.pack(side="left", fill="both", expand=True)
         self.categories.bind("<<ListboxSelect>>", self.select_category)
-        position = ttk.Frame(sidebar)
-        position.pack(fill="x", pady=(5, 0))
-        self.edit_button(position, "↑ Выше", lambda: self.move_category(-1)).pack(side="left", fill="x", expand=True)
-        self.edit_button(position, "↓ Ниже", lambda: self.move_category(1)).pack(side="left", fill="x", expand=True)
         for title, command in (
             ("Создать категорию", self.create_category), ("Переименовать", self.rename_category),
             ("Удалить категорию", self.delete_category), ("Восстановить категорию", self.restore_category),
@@ -295,7 +264,6 @@ class Editor:
                 self.world_error = str(error)
         self.progress.set_source(self.world.research if self.world is not None else None)
         self.reload()
-        window.bind("<FocusIn>", self.refresh_on_focus, add="+")
 
     def edit_button(self, parent, title, command):
         button = ttk.Button(parent, text=title, command=command)
@@ -319,7 +287,21 @@ class Editor:
 
         self.pick("Сохранение Space Engineers", entries, choose)
 
+    def reload_world(self):
+        if self.world is not None:
+            self.open_world(self.world.path)
+        else:
+            self.choose_world()
+
     def open_world(self, path):
+        if self.dirty:
+            decision = messagebox.askyesnocancel("Сменить сохранение", "Сохранить правки раскладки?", parent=self.window)
+            if decision is None:
+                return
+            if decision:
+                self.save()
+                if self.dirty:
+                    return
         if not self.progress.prepare_leave():
             return
         try:
@@ -327,22 +309,9 @@ class Editor:
         except (OSError, ET.ParseError) as error:
             messagebox.showerror("Чтение сохранения", str(error), parent=self.window)
             return
-        editing = any(mod.file.casefold() == "sentis_v5.1_modpack_2" or mod.id == "3843958494" for mod in source.mods)
-        if self.dirty and not editing:
-            decision = messagebox.askyesnocancel("Сменить сохранение", "Сохранить правки Sentis V5.1?", parent=self.window)
-            if decision is None:
-                return
-            if decision:
-                self.save()
-                if self.dirty:
-                    return
-            else:
-                self.dirty = False
-            self.undo.clear()
-        self.world, self.can_edit = source, editing
+        self.world, self.layout_target = source, None
+        self.edits, self.undo, self.dirty = {}, [], False
         self.progress.set_source(source.research)
-        for button in self.edit_buttons:
-            button.state(["!disabled"] if self.can_edit else ["disabled"])
         self.reload()
 
     def show_mods(self):
@@ -369,53 +338,15 @@ class Editor:
             content.insert("end", "Файлы с ошибкой чтения\n" + "\n".join(self.world.issues))
         content.configure(state="disabled")
 
-    def snapshot_signature(self):
-        if self.world is not None and self.world.path != self.default_world:
-            return None
-        versions = []
-        for path in sorted(self.storage.glob("*.xml")):
-            if path.name == "layout.xml":
-                continue
-            try:
-                versions.append((path.name, path.stat().st_mtime_ns))
-            except FileNotFoundError:
-                continue
-        return tuple(versions)
-
-    def refresh_snapshots(self):
-        if self.snapshot_signature() == self.snapshot_version:
-            return False
-        self.reload()
-        return True
-
-    def refresh_on_focus(self, event):
-        if event.widget is self.window:
-            self.refresh_snapshots()
-
     def reload(self):
-        if self.dirty:
-            # Preserve edits in memory while new categories are read from the game.
-            pending = self.edits
-        else:
-            pending = None
+        base = self.world.categories.copy() if self.world is not None else {}
+        grids = self.world.grids.copy() if self.world is not None else {}
+        self.can_edit = bool(self.world and local_targets(self.world, self.user_data))
+        for button in self.edit_buttons:
+            button.state(["!disabled"] if self.can_edit else ["disabled"])
         try:
-            snapshot_version = self.snapshot_signature()
-            base = self.world.categories.copy() if self.world is not None else {}
-            grids = self.world.grids.copy() if self.world is not None else {}
-            document = read_xml(self.storage / "layout.xml", "SentisGMenu") if self.can_edit else ET.Element("SentisGMenu")
-            if self.world is None or self.world.path == self.default_world:
-                live = {node.get("id"): node.get("name") for node in
-                        read_xml(self.storage / "categories.xml", "Categories").findall("Category")}
-                if live:
-                    base = base | live
-                    base = {key: base[key] for key in dict.fromkeys([*live, *base])}
-                    for category in base:
-                        snapshot = read_xml(snapshot_path(self.storage, category), "Missing")
-                        if snapshot.tag == "Grid":
-                            grids[category] = snapshot
             catalog, category_catalogs = {}, {}
-            # Prefer the selected category's artwork in the grid, and live artwork in the shared catalog.
-            for category, snapshot in sorted(grids.items(), key=lambda entry: entry[1].get("source") == "save"):
+            for category, snapshot in grids.items():
                 content = snapshot.get("content", "")
                 category_catalog = category_catalogs.setdefault(category, {})
                 for slot in snapshot.findall("Slot"):
@@ -443,10 +374,6 @@ class Editor:
         self.base, self.grids, self.catalog = base, grids, catalog
         self.category_catalogs = category_catalogs
         self.variant_members, self.variant_sizes = variants, sizes
-        self.snapshot_version = snapshot_version
-        self.edits = pending if pending is not None else {
-            node.get("id"): node for node in document.findall("Category")
-        }
         self.refresh_categories(self.category or ALL)
 
     def name(self, category):
@@ -454,9 +381,7 @@ class Editor:
         return (edit.get("name") if edit is not None else None) or self.base.get(category, category)
 
     def refresh_categories(self, preferred):
-        order = self.edits.get("$order", ())
-        preferred_order = [node.get("id") for node in order]
-        self.category_ids = [key for key in dict.fromkeys([ALL, *preferred_order, *self.base, *self.edits])
+        self.category_ids = [key for key in dict.fromkeys([ALL, *self.base, *self.edits])
                              if (key in self.base or key.startswith(CUSTOM)) and
                              (key not in self.edits or self.edits[key].get("hidden") != "true")]
         self.categories.delete(0, "end")
@@ -476,8 +401,7 @@ class Editor:
             category = self.category_ids[index[0]]
             if category != self.category:
                 self.category = category
-                if not self.refresh_snapshots():
-                    self.update_grid()
+                self.update_grid()
 
     def update_grid(self):
         self.cancel_variant_drag()
@@ -489,11 +413,7 @@ class Editor:
             self.columns = int(edited.get("columns", "10"))
         self.slots = [slot.get("id") for slot in snapshot.findall("Slot")] if snapshot is not None else []
         if edited is not None and int(edited.get("columns", "10")) == self.columns:
-            order = [slot.get("id") for slot in edited.findall("Slot")]
-            if self.category == ALL:
-                known = set(order) | {node.get("id") for node in edited.findall("Known")}
-                order.extend(key for key in dict.fromkeys(self.slots) if key and key not in known)
-            self.slots = order
+            self.slots = [slot.get("id") for slot in edited.findall("Slot")]
         self.selected, self.drag = None, None
         self.title.configure(text=self.name(self.category) if self.category else "")
         self.canvas.yview_moveto(0)
@@ -501,21 +421,23 @@ class Editor:
         if self.world is not None:
             missing = sum(mod.location is None for mod in self.world.mods)
             count = f"{len(self.world.mods)} модов" + (f" · {missing} отсутствуют на диске" if missing else "")
-            source = "из сохранения и файлов модов" if snapshot is not None and snapshot.get("source") == "save" else "снимок игры"
+            source = "файлы игры и модов"
             if self.category and self.category.startswith(CUSTOM):
                 source = "пользовательская категория"
             mode = "" if self.can_edit else " · просмотр"
             self.source.set(f"{self.world.path.name} · {count} · {source}{mode}")
         else:
-            self.source.set("Снимок игры" if self.base else getattr(self, "world_error", ""))
+            self.source.set(getattr(self, "world_error", ""))
         if not self.base:
             self.status.set("Выберите мир через «Сохранение…», чтобы загрузить категории.")
         elif not self.grid_available():
             self.status.set("Для этой категории пока нет данных раскладки.")
-        elif self.can_edit:
+        elif self.can_edit and self.category == ALL:
             self.status.set("Перетащите плитку или нажмите пробел, чтобы сдвинуть выбранный блок и все следующие.")
+        elif self.can_edit:
+            self.status.set("Выберите блоки для категории. Порядок плиток в категории определяет игра.")
         else:
-            self.status.set("Редактирование и применение раскладки доступны в мирах Sentis V5.1.")
+            self.status.set("Выберите сохранение с подключённым локальным модом, чтобы сохранить правки.")
 
     def grid_available(self):
         return bool(self.category and (
@@ -542,15 +464,31 @@ class Editor:
     def save(self):
         if not self.can_edit or not self.dirty:
             return
+        targets = local_targets(self.world, self.user_data)
+        if self.layout_target is not None:
+            self.save_to_mod(self.layout_target)
+        elif len(targets) == 1:
+            self.save_to_mod(targets[0].location)
+        else:
+            self.pick("Локальный мод для раскладки", [(str(mod.location), mod.name) for mod in targets],
+                      lambda location: self.save_to_mod(Path(location)))
+
+    def save_to_mod(self, target):
         try:
-            root = ET.Element("SentisGMenu", version="1")
-            root.extend(self.edits.values())
-            write_xml(self.storage / "layout.xml", root)
-        except OSError as error:
+            write_changes(self.world, target, self.edits, self.storage)
+        except (OSError, ValueError, ET.ParseError) as error:
+            self.layout_target = None
             messagebox.showerror("Сохранение G-меню", str(error), parent=self.window)
             return
-        self.dirty = False
-        self.status.set("Сохранено. Закройте и снова откройте G-меню в игре.")
+        self.layout_target = target
+        self.edits, self.undo, self.dirty = {}, [], False
+        try:
+            self.world = load_menu(self.world.path, self.user_data)
+        except (OSError, ET.ParseError) as error:
+            messagebox.showerror("Раскладка записана", f"Не удалось перечитать моды.\n{error}", parent=self.window)
+            return
+        self.reload()
+        self.status.set("Раскладка записана в локальный мод. Повторно загрузите мир.")
 
     def show_tab_footer(self, _event):
         if self.tabs.select() == str(self.progress):
@@ -610,40 +548,30 @@ class Editor:
         ):
             return
         self.remember()
-        if self.category.startswith(CUSTOM):
+        if self.category.startswith(CUSTOM) and self.category not in self.base:
             del self.edits[self.category]
         else:
             self.edit_for(self.category).set("hidden", "true")
         self.refresh_categories(None)
 
-    def move_category(self, offset):
-        if self.category in (None, ALL):
-            return
-        index = self.category_ids.index(self.category)
-        target = index + offset
-        if not 1 <= target < len(self.category_ids):
-            return
-        self.remember()
-        order = self.category_ids.copy()
-        order[index], order[target] = order[target], order[index]
-        node = self.edit_for("$order")
-        node.clear()
-        node.set("id", "$order")
-        for key in order[1:]:
-            ET.SubElement(node, "Item", id=key)
-        self.refresh_categories(self.category)
-
     def restore_category(self):
-        hidden = [(key, self.name(key)) for key in self.base
-                  if key in self.edits and self.edits[key].get("hidden") == "true"]
-        if not hidden:
-            return
-        self.pick("Восстановить категорию", hidden, self.unhide)
+        hidden = dict(self.world.hidden_layout) if self.world else {}
+        for key, edit in self.edits.items():
+            if edit.get("hidden") == "true":
+                hidden[key] = self.name(key)
+            elif edit.get("hidden") == "false":
+                hidden.pop(key, None)
+        if hidden:
+            self.pick("Восстановить категорию", list(hidden.items()), self.unhide)
 
     def unhide(self, key):
         self.remember()
-        self.edits[key].attrib.pop("hidden")
-        self.refresh_categories(key)
+        if key in self.base:
+            self.edits[key].attrib.pop("hidden")
+            self.refresh_categories(key)
+        else:
+            self.edit_for(key).set("hidden", "false")
+            self.status.set("Категория вернётся в список после сохранения раскладки.")
 
     def reset_grid(self):
         edit = self.edits.get(self.category)
@@ -660,13 +588,6 @@ class Editor:
         grid = ET.Element("Grid", columns=str(self.columns))
         for key in self.slots:
             ET.SubElement(grid, "Slot", {"id": key} if key else {})
-        if self.category == ALL:
-            known = {node.get("id") for node in previous.findall("Known")} if previous is not None else set()
-            snapshot = self.grids.get(ALL)
-            if snapshot is not None:
-                known.update(node.get("id") for node in snapshot.findall("Slot"))
-            for key in sorted(known - {None}):
-                ET.SubElement(grid, "Known", id=key)
         if previous is not None:
             edit.remove(previous)
         edit.append(grid)
@@ -679,7 +600,7 @@ class Editor:
         return "break"
 
     def insert_blank(self, *, keep_block_selected=False):
-        if self.can_edit and self.grid_available() and len(self.slots) < MAX_SLOTS:
+        if self.can_edit and self.category == ALL and self.grid_available() and len(self.slots) < MAX_SLOTS:
             self.remember()
             index = min(self.selected, len(self.slots)) if self.selected is not None else len(self.slots)
             self.slots.insert(index, None)
@@ -688,11 +609,17 @@ class Editor:
 
     def remove_slot(self):
         if self.can_edit and self.grid_available() and self.selected is not None and self.selected < len(self.slots):
+            if self.category == ALL and self.slots[self.selected] is not None:
+                self.status.set("Состав «Все блоки» определяют блоки и группы вариантов мода.")
+                return
             self.remember()
             self.slots.pop(self.selected)
             self.record_slots()
 
     def open_catalog(self):
+        if self.grid_available() and self.category == ALL:
+            self.status.set("Добавляйте отдельные варианты в обычную или новую категорию.")
+            return
         if self.grid_available():
             entries = [(key, self.variant_label(key) + ("  +" if key.startswith("group:") else ""))
                        for key in self.catalog if key not in self.slots]
@@ -702,26 +629,22 @@ class Editor:
     def add_tile(self, key, *, drop_at=None):
         if not self.can_edit or not self.grid_available():
             return
+        if self.category == ALL and key not in self.slots:
+            self.status.set("Состав «Все блоки» определяют блоки и группы вариантов мода.")
+            return
         if key in self.slots:
-            if drop_at is not None and (source := self.slots.index(key)) != drop_at:
+            if drop_at is not None and self.category == ALL and (source := self.slots.index(key)) != drop_at:
                 self.remember()
                 move_slot(self.slots, source, drop_at)
                 self.selected = drop_at
                 self.record_slots()
             return
 
-        index = drop_at if drop_at is not None else (self.selected if self.selected is not None else len(self.slots))
-        occupied = index < len(self.slots) and self.slots[index] is not None
-        required_slots = max(len(self.slots) + int(occupied), index + 1)
-        if required_slots > MAX_SLOTS:
+        if len(self.slots) >= MAX_SLOTS:
             return
         self.remember()
-        self.slots.extend([None] * max(0, index - len(self.slots)))
-        if index < len(self.slots) and not occupied:
-            self.slots[index] = key
-        else:
-            self.slots.insert(index, key)
-        self.selected = index if drop_at is not None else min(index + 1, MAX_SLOTS - 1)
+        self.slots.append(key)
+        self.selected = len(self.slots) - 1
         self.record_slots()
 
     def pick(self, title, entries, callback, *, groups_filter=False):
@@ -942,7 +865,7 @@ class Editor:
                 return
         self.close_variant_popup()
         self.selected = index
-        self.drag = index if self.can_edit else None
+        self.drag = index if self.can_edit and self.category == ALL else None
         self.redraw()
         if key:
             self.status.set(self.variant_label(key))

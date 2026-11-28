@@ -8,10 +8,8 @@ from zipfile import BadZipFile, ZipFile
 
 ALL = "$all"
 COLUMNS = 10
-PRIMARY_SAVE = "sentis v5.1"
 WORKSHOP_APP = "244850"
 FORCED = ("ShipWeapons", "ShipTools", "Weapons", "Tools", "CharacterWeapons", "CharacterTools", "CharacterAnimations", "Groups")
-TIER_ROWS = {"Section1_Position3_Power", "Section1_Position3_Production", "Section1_Position3_Propulsion", "Tools"}
 RESEARCH_SECTIONS = {"ResearchGroups", "ResearchBlocks"}
 SECTIONS = RESEARCH_SECTIONS | {"CubeBlocks", "BlockVariantGroups", "BlockPositions", "CategoryClasses",
             "PhysicalItems", "Animations", "Emotes", "VoxelHands", "GridCreators"}
@@ -45,6 +43,10 @@ class Menu:
     issues: list[str]
     research: ResearchSource | None = None
     variant_members: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    block_pairs: dict[str, str] = field(default_factory=dict)
+    hidden_layout: dict[str, str] = field(default_factory=dict)
+    category_sources: dict[str, set[Path]] = field(default_factory=dict)
+    position_sources: dict[str, Path] = field(default_factory=dict)
 
 
 @dataclass
@@ -63,7 +65,7 @@ def saved_worlds(user_data):
     return sorted(
         {p.parent for name in ("Sandbox.sbc", "Sandbox_config.sbc")
          for p in (user_data / "Saves").glob(f"*/*/{name}")},
-        key=lambda path: (path.name.casefold() != PRIMARY_SAVE, path.name.casefold(), str(path)),
+        key=lambda path: (path.name.casefold(), str(path)),
     )
 
 
@@ -187,6 +189,9 @@ class DefinitionMenu:
         self.issues = []
         self.research_groups, self.research_rules = {}, {}
         self.research_origins = defaultdict(set)
+        self.hidden_layout = set()
+        self.category_sources = defaultdict(set)
+        self.position_sources = {}
 
     def icon_paths(self, element, location):
         icons = []
@@ -211,6 +216,8 @@ class DefinitionMenu:
                     name = element.findtext("Name")
                     if not name or not flag(element, "Public"):
                         continue
+                    if source is not None:
+                        self.category_sources[name].add(source)
                     category = self.categories.setdefault(name, Category(element))
                     members = dict.fromkeys(
                         value.text.strip().removeprefix("MyObjectBuilder_")
@@ -245,6 +252,8 @@ class DefinitionMenu:
                         try:
                             self.positions[name] = (int(element.findtext("Position/X", "-1")),
                                                     int(element.findtext("Position/Y", "-1")))
+                            if source is not None:
+                                self.position_sources[name] = source
                         except ValueError:
                             continue
             elif tag in SECTIONS:
@@ -311,7 +320,15 @@ class DefinitionMenu:
             if not name or name.startswith("#") or Path(name).name != name:
                 continue
             try:
-                self.ingest(ET.parse(data / name).getroot(), location, patch=True)
+                adjustment = ET.parse(data / name).getroot()
+                self.ingest(adjustment, location, patch=True, source=data / name)
+                if name == "ZZZ_GMenuEditor.xml":
+                    for category in adjustment.findall("CategoryClasses/Category"):
+                        key = category.findtext("Name")
+                        if category.findtext("IsBlockCategory") == "false":
+                            self.hidden_layout.add(key)
+                        elif category.findtext("IsBlockCategory") == "true":
+                            self.hidden_layout.discard(key)
             except (ET.ParseError, OSError):
                 self.issues.append(f"{location} / {name}")
 
@@ -378,7 +395,7 @@ class DefinitionMenu:
                 definition = (self.items if kind == "item" else self.blocks)[key]
                 slot = ET.SubElement(doc, "Slot", id=tile,
                                      name=self.display_name(definition.element, key.partition("/")[2]))
-                group_art = category == ALL or category in TIER_ROWS
+                group_art = category == ALL
                 icons = group_icons.get(key, definition.icons) if kind == "group" and group_art else definition.icons
                 for icon in icons:
                     ET.SubElement(slot, "Icon").text = icon
@@ -420,7 +437,6 @@ class DefinitionMenu:
         for key in (*self.blocks, *self.items):
             subtypes[key.partition("/")[2]].append(key)
 
-        weapon_ranks = read_weapon_ranks(mods)
         for name in sorted(self.categories, key=category_rank):
             category = self.categories[name]
             if not flag(category.element, "IsBlockCategory") or (not self.survival and not flag(category.element, "ShowInCreative")):
@@ -457,53 +473,24 @@ class DefinitionMenu:
                         selected.extend(member for member in stages.get(primary, ())
                                         if member in visible_blocks and member not in already_selected)
                 selected = list(dict.fromkeys(selected))
-            if name in TIER_ROWS and any(key in group_icons for key in selected):
-                covered = set()
-                for key in selected:
-                    if key not in group_icons:
-                        continue
-                    align(entries)
-                    entries.append(block_tile(key))
-                    first_pair = pair_name(self.blocks[key].element, key)
-                    members = defaultdict(list)
-                    for member in groups[key]:
-                        pair = pair_name(self.blocks[member].element, member)
-                        if pair != first_pair and member in visible_blocks:
-                            members[pair].append(member)
-                    entries.extend(tile_id("cube", best_block(keys, self.blocks)) for keys in members.values())
-                    covered.update(members)
-                    covered.add(first_pair)
-                loose = [block_tile(key) for key in selected
-                         if pair_name(self.blocks[key].element, key) not in covered]
-                if loose:
-                    align(entries)
-                    entries.extend(loose)
-            elif name == "Weapons" and weapon_ranks:
-                ranked = sorted(
-                    ((weapon_rank(self.blocks[key].element, key, weapon_ranks), key)
-                     for key in selected
-                     if pair_name(self.blocks[key].element, key) not in {"ExplosiveBarrel", "WarheadType2"}),
-                    key=lambda entry: entry[0],
-                )
-                previous = None
-                for rank, key in ranked:
-                    if rank[0] != previous:
-                        align(entries)
-                    entries.append(block_tile(key))
-                    previous = rank[0]
-            else:
-                entries.extend(block_tile(key) for key in selected)
+            entries.extend(block_tile(key) for key in selected)
             if entries:
                 names[name] = self.display_name(category.element, name)
                 grids[name] = grid(name, list(entries) if None in entries else list(dict.fromkeys(entries)))
-        local = next((mod.location for mod in mods if mod.file.casefold() == "sentis_v5.1_modpack_2"
-                      and mod.location and mod.location.is_dir()), None)
         targets = None
-        if local is not None:
-            research = local / "Data" / "Research"
-            pair = research / "SentisResearchGroups.sbc", research / "SentisResearchBlocks.sbc"
-            if all(file.is_file() for file in pair):
-                targets = pair
+        for mod in reversed(mods):
+            if mod.id or not mod.location or not mod.location.is_dir():
+                continue
+            files = {section: {file for (kind, _), origins in self.research_origins.items() if kind == section
+                               for file in origins if file and file.suffix.casefold() == ".sbc"
+                               and file.is_relative_to(mod.location / "Data")}
+                     for section in ("ResearchGroups", "ResearchBlocks")}
+            if all(len(paths) == 1 for paths in files.values()):
+                groups_file = next(iter(files["ResearchGroups"]))
+                rules_file = next(iter(files["ResearchBlocks"]))
+                if groups_file != rules_file:
+                    targets = groups_file, rules_file
+                    break
         research = ResearchSource(
             self.research_groups, self.research_rules, self.research_origins,
             {key: (self.display_name(block.element, key.partition("/")[2]), str(self.content),
@@ -518,40 +505,14 @@ class DefinitionMenu:
             if member_tiles:
                 for member in members:
                     variant_members[tile_id("group", member)] = member_tiles
-        return Menu(path, mods, names, grids, self.issues, research, variant_members)
+        block_pairs = {key: pair for pair, keys in pairs.items() for key in keys}
+        hidden = {key: self.display_name(self.categories[key].element, key) for key in self.hidden_layout
+                  if key in self.categories and not flag(self.categories[key].element, "IsBlockCategory")}
+        return Menu(path, mods, names, grids, self.issues, research, variant_members, block_pairs, hidden, self.category_sources, self.position_sources)
 
 
-def read_weapon_ranks(mods):
-    ranks = {}
-    for mod in mods:
-        if mod.location and mod.location.is_dir():
-            path = mod.location / "Data" / "SentisWeaponMenu.txt"
-            if not path.is_file():
-                continue
-            for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
-                fields = line.split("|")
-                if len(fields) == 3 and not line.startswith("#"):
-                    try:
-                        ranks[fields[0]] = (int(fields[1]), float(fields[2]))
-                    except ValueError:
-                        continue
-    return ranks
-
-
-def weapon_rank(block, key, ranks):
-    pair = pair_name(block, key)
-    if pair == "Warhead":
-        return (0, -2, 0)
-    if pair == "Sentis_Interior_Turret":
-        return (0, -1, 0)
-    color, damage = ranks.get(pair, (0, 0))
-    if color > 0:
-        return (color + 2, 0, damage)
-    components = {node.get("Subtype", "").casefold() for node in block.findall("Components/Component")}
-    if "plasmacompressor" in components:
-        return (2, 1, damage)
-    tier = max((int(item[-1]) - 1 for item in components if item.endswith(("_t3", "_t2"))), default=0)
-    return (tier, 0, damage)
+def has_mod_adjuster(mods):
+    return any(mod.id == "3017795356" or "modadjusterv2" in "".join(mod.name.casefold().split()) for mod in mods)
 
 
 def load_menu(path, user_data):
@@ -572,7 +533,7 @@ def load_menu(path, user_data):
     for mod in mods:
         if mod.location is not None:
             definitions.read_source(mod.location, russian)
-    if any(mod.id == "3017795356" or "modadjusterv2" in mod.name.casefold() for mod in mods):
+    if has_mod_adjuster(mods):
         for mod in mods:
             if mod.location is not None:
                 definitions.read_adjustments(mod.location)
