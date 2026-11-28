@@ -2,6 +2,8 @@
 
 Редактор G-меню и дерева исследований для Windows. Читает сохранения, определения игры и подключённых модов. Правки записываются в локальный мод, который Space Engineers загружает вместе с миром.
 
+![Редактор G-меню Space Engineers, раздел «Все блоки»](assets/editor-screenshot.png)
+
 ## Запуск
 
 1. Скачайте ZIP и распакуйте его. [Скачать редактор](https://github.com/despc/Sentis-G-Menu-Editor/archive/refs/heads/main.zip)
